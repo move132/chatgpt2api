@@ -26,3 +26,5 @@ debug
 .claude
 artifacts
 .DS_Store
+sentinel_solver
+config.local.json
