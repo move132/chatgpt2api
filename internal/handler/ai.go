@@ -49,6 +49,11 @@ func (h *AIHandler) chat(c *gin.Context) {
 		model = "auto"
 		body["model"] = model
 	}
+	if h.isImageChatRequest(model, body) {
+		logImageJSONRequest(c, body)
+		writeError(c, http.StatusBadRequest, errors.New("image generation is not supported on /v1/chat/completions; use /v1/images/generations or /v1/images/edits instead"))
+		return
+	}
 	messages := mapMessages(body["messages"])
 	if len(messages) == 0 {
 		if prompt, ok := body["prompt"].(string); ok {
@@ -79,34 +84,6 @@ func (h *AIHandler) chat(c *gin.Context) {
 	}
 	requestData, _ := json.Marshal(messages)
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "文本生成", string(requestData), time.Now())
-	if h.service.IsImageModel(model) || imageModalityRequested(body["modalities"]) {
-		id, created := service.NewID("chatcmpl-"), time.Now().Unix()
-		request := imageRequestFromMessages(messages, model, body, requestBaseURL(c))
-		results, err := h.service.Images(c.Request.Context(), request, callLog)
-		if err != nil {
-			writeImageError(c, err)
-			return
-		}
-		content := imageMarkdown(results)
-		response := map[string]any{
-			"id": id, "object": "chat.completion", "created": created, "model": model,
-			"choices": []any{map[string]any{"index": 0, "message": map[string]string{"role": "assistant", "content": content}, "finish_reason": "stop"}},
-			"usage":   service.ChatImageUsage(request, results),
-		}
-		if !stream {
-			c.JSON(http.StatusOK, response)
-			return
-		}
-		startSSE(c)
-		writeSSE(c, map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"role": "assistant", "content": content}, "finish_reason": nil}}})
-		writeSSE(c, map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}})
-		if includeUsage {
-			writeSSE(c, map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{}, "usage": service.ChatImageUsage(request, results)})
-		}
-		c.Writer.WriteString("data: [DONE]\n\n")
-		c.Writer.Flush()
-		return
-	}
 	cacheKey := h.service.ProtocolCacheKey("chat.completions", body, messages, stream)
 	if stream {
 		var cached []gin.H
@@ -226,6 +203,10 @@ func (h *AIHandler) responses(c *gin.Context) {
 		model = "auto"
 		body["model"] = model
 	}
+	isImageGeneration := hasResponseImageGenerationTool(body)
+	if isImageGeneration {
+		logImageJSONRequest(c, body)
+	}
 	messages := protocol.MessagesFromInput(body["input"], body["instructions"])
 	if err := decodeMessageImages(c.Request.Context(), messages); err != nil {
 		writeError(c, http.StatusBadRequest, err)
@@ -245,7 +226,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 	}
 	requestData, _ := json.Marshal(messages)
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", string(requestData), time.Now())
-	if imageGenerationRequested(body["tools"]) {
+	if isImageGeneration {
 		id, created := service.NewID("resp_"), time.Now().Unix()
 		request := imageRequestFromMessages(messages, model, body, requestBaseURL(c))
 		request.ResponseFormat = "b64_json"
@@ -256,7 +237,28 @@ func (h *AIHandler) responses(c *gin.Context) {
 		}
 		output := make([]gin.H, 0, len(results))
 		for _, result := range results {
-			output = append(output, gin.H{"id": service.NewID("ig_"), "type": "image_generation_call", "status": "completed", "result": result.B64, "revised_prompt": result.RevisedPrompt})
+			value := strings.TrimSpace(result.B64)
+			if value == "" {
+				value = strings.TrimSpace(result.URL)
+			}
+			if value == "" {
+				continue
+			}
+			revised := strings.TrimSpace(result.RevisedPrompt)
+			if revised == "" {
+				revised = request.Prompt
+			}
+			item := gin.H{
+				"id":             service.NewID("ig_"),
+				"type":           "image_generation_call",
+				"status":         "completed",
+				"result":         value,
+				"revised_prompt": revised,
+			}
+			if urlVal := strings.TrimSpace(result.URL); urlVal != "" {
+				item["url"] = urlVal
+			}
+			output = append(output, item)
 		}
 		response := completedResponse(id, model, created, output, service.ImageUsage(request, results), false)
 		if stream {
@@ -472,6 +474,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 }
 
 func (h *AIHandler) images(c *gin.Context) {
+	logIncomingImageEndpointRequest(c)
 	request, err := parseImageRequest(c)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err)
@@ -494,6 +497,9 @@ func (h *AIHandler) images(c *gin.Context) {
 			item["url"] = result.URL
 		} else {
 			item["b64_json"] = result.B64
+			if result.Fallback && result.URL != "" {
+				item["url"] = result.URL
+			}
 		}
 		data = append(data, item)
 	}
@@ -789,6 +795,7 @@ func imageReferences(value any) []imageReference {
 	}
 	return nil
 }
+
 // 图片地址只允许访问公网，拨号时校验解析后的真实地址，重定向和域名解析到内网同样会被拒绝
 var imageFetchClient = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: 10 * time.Second, Control: func(network string, address string, conn syscall.RawConn) error {
 	host, _, _ := net.SplitHostPort(address)
@@ -1034,18 +1041,31 @@ func imageString(value any, fallback string) string {
 	}
 	return text
 }
-func imageMarkdown(results []service.ImageResult) string {
-	parts := make([]string, 0, len(results))
-	for _, result := range results {
-		parts = append(parts, "![Generated Image]("+result.URL+")")
-	}
-	return strings.Join(parts, "\n")
+
+func (h *AIHandler) isImageChatRequest(model string, body map[string]any) bool {
+	return (h.service != nil && h.service.IsImageModel(model)) || imageModalityRequested(body["modalities"]) || hasResponseImageGenerationTool(body)
 }
+
+func hasResponseImageGenerationTool(body map[string]any) bool {
+	if body == nil {
+		return false
+	}
+	if imageGenerationRequested(body["tools"]) {
+		return true
+	}
+	if choice, ok := body["tool_choice"].(map[string]any); ok {
+		kind, _ := choice["type"].(string)
+		return strings.TrimSpace(kind) == "image_generation"
+	}
+	return false
+}
+
 func imageGenerationRequested(value any) bool {
 	items, _ := value.([]any)
 	for _, raw := range items {
 		item, _ := raw.(map[string]any)
-		if item["type"] == "image_generation" {
+		kind, _ := item["type"].(string)
+		if strings.TrimSpace(kind) == "image_generation" {
 			return true
 		}
 	}
@@ -1055,7 +1075,8 @@ func imageGenerationRequested(value any) bool {
 func imageModalityRequested(value any) bool {
 	items, _ := value.([]any)
 	for _, item := range items {
-		if item == "image" {
+		text, _ := item.(string)
+		if strings.EqualFold(strings.TrimSpace(text), "image") {
 			return true
 		}
 	}

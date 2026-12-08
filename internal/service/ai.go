@@ -13,6 +13,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"io"
 	"math"
 	"net/http"
 	"slices"
@@ -36,7 +37,12 @@ type AIService struct {
 	config   *config.Config
 	cacheMu  sync.Mutex
 	cache    map[string]cachedProtocol
+
+	fallbackMu       sync.Mutex
+	fallbackImageB64 string
 }
+
+var sensitiveWordFallbackImageURL = "https://img3.67.si/images/2026/sensitive_word_error.jpg"
 type cachedProtocol struct {
 	Value     json.RawMessage
 	ExpiresAt time.Time
@@ -64,6 +70,7 @@ type ImageResult struct {
 	B64           string
 	URL           string
 	RevisedPrompt string
+	Fallback      bool
 }
 type ImageError struct {
 	Err            error
@@ -340,22 +347,127 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	return result, false, nil
 }
 
+func (s *AIService) loadSensitiveWordFallbackBase64(ctx context.Context, fallbackURL string) (string, error) {
+	s.fallbackMu.Lock()
+	defer s.fallbackMu.Unlock()
+	if s.fallbackImageB64 != "" {
+		return s.fallbackImageB64, nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fallbackURL, nil)
+	if err != nil {
+		logJSONEvent(map[string]any{
+			"event":        "sensitive_word_fallback_image_download_failed",
+			"fallback_url": fallbackURL,
+			"error":        err.Error(),
+		})
+		return "", err
+	}
+	client := http.DefaultClient
+	if s.proxy != nil {
+		client = s.proxy.Client("", true, false)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		logJSONEvent(map[string]any{
+			"event":        "sensitive_word_fallback_image_download_failed",
+			"fallback_url": fallbackURL,
+			"error":        err.Error(),
+		})
+		return "", err
+	}
+	defer response.Body.Close()
+	data, readErr := io.ReadAll(io.LimitReader(response.Body, 20<<20))
+	if readErr != nil {
+		logJSONEvent(map[string]any{
+			"event":        "sensitive_word_fallback_image_download_failed",
+			"fallback_url": fallbackURL,
+			"error":        readErr.Error(),
+		})
+		return "", readErr
+	}
+	contentType := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
+	if response.StatusCode < 200 || response.StatusCode >= 300 || !strings.HasPrefix(contentType, "image/") || len(data) == 0 {
+		logJSONEvent(map[string]any{
+			"event":          "sensitive_word_fallback_image_invalid_response",
+			"fallback_url":   fallbackURL,
+			"status_code":    response.StatusCode,
+			"content_type":   contentType,
+			"content_length": len(data),
+		})
+		return "", errors.New("failed to load sensitive word fallback image")
+	}
+	encoded := base64.StdEncoding.EncodeToString(data)
+	s.fallbackImageB64 = encoded
+	return encoded, nil
+}
+
+func (s *AIService) sensitiveWordFallback(ctx context.Context, request ImageRequest) ([]ImageResult, bool, error) {
+	if s.config == nil {
+		return nil, false, nil
+	}
+	matched := config.MatchSensitiveWord(request.Prompt, s.config.SensitiveWordList())
+	if matched == "" {
+		return nil, false, nil
+	}
+	fallbackURL := sensitiveWordFallbackImageURL
+	responseFormat := request.ResponseFormat
+	if responseFormat == "" {
+		responseFormat = "b64_json"
+	}
+	logJSONEvent(map[string]any{
+		"event":           "sensitive_word_fallback_image_returned",
+		"matched_word":    matched,
+		"model":           request.Model,
+		"requested_n":     request.Count,
+		"returned_n":      1,
+		"response_format": responseFormat,
+		"fallback_url":    fallbackURL,
+	})
+	result := ImageResult{URL: fallbackURL, RevisedPrompt: request.Prompt, Fallback: true}
+	if responseFormat != "url" {
+		encoded, err := s.loadSensitiveWordFallbackBase64(ctx, fallbackURL)
+		if err != nil {
+			return nil, true, newImageError(errors.New("failed to load sensitive word fallback image"))
+		}
+		result.B64 = encoded
+	}
+	return []ImageResult{result}, true, nil
+}
+
 func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *CallLog) ([]ImageResult, error) {
 	if request.Model == "" || request.Model == "auto" {
 		request.Model = s.config.ImageModelName
 	}
 	if !s.IsImageModel(request.Model) {
 		err := newImageError(fmt.Errorf("unsupported image model, supported models: %s", s.config.ImageModelName))
-		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
+		if callLog != nil {
+			callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
+		}
 		return nil, err
 	}
 	if request.Count < 1 || request.Count > 4 {
 		err := errors.New("n must be between 1 and 4")
-		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
+		if callLog != nil {
+			callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
+		}
 		return nil, err
 	}
 	if s.config.BaseURL != "" {
 		request.BaseURL = s.config.BaseURL
+	}
+	if results, matched, err := s.sensitiveWordFallback(ctx, request); matched {
+		if err != nil {
+			if callLog != nil {
+				callLog.Save("敏感词备用图片加载失败", "failed", map[string]any{"error": err.Error()})
+			}
+			return nil, err
+		}
+		if callLog != nil {
+			callLog.Save("敏感词命中，返回备用图片", "success", map[string]any{"urls": []string{results[0].URL}})
+		}
+		return results, nil
 	}
 	request.Images = applyMasks(request.Images, request.Masks)
 	results := make([]ImageResult, request.Count)
@@ -375,7 +487,9 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 					errs <- err
 					return
 				}
-				callLog.Add("更换账号重试", map[string]any{"position": index, "attempt": attempt + 1, "error": err.Error()})
+				if callLog != nil {
+					callLog.Add("更换账号重试", map[string]any{"position": index, "attempt": attempt + 1, "error": err.Error()})
+				}
 			}
 		}(index)
 	}
@@ -387,14 +501,23 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		if errors.As(err, &imageErr) {
 			detail["account_email"], detail["conversation_id"] = imageErr.AccountEmail, imageErr.ConversationID
 		}
-		callLog.Save("调用失败", "failed", detail)
+		if callLog != nil {
+			callLog.Save("调用失败", "failed", detail)
+		}
 		return nil, err
 	}
 	urls := make([]string, 0, len(results))
+	prompt := request.Prompt
 	for _, result := range results {
 		urls = append(urls, result.URL)
+		if strings.TrimSpace(result.RevisedPrompt) != "" && prompt == request.Prompt {
+			prompt = result.RevisedPrompt
+		}
 	}
-	callLog.Save("调用完成", "success", map[string]any{"urls": urls})
+	if callLog != nil {
+		callLog.Save("调用完成", "success", map[string]any{"urls": urls})
+	}
+	s.sendImagesToTelegramAsync(results, prompt)
 	return results, nil
 }
 

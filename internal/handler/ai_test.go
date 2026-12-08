@@ -7,8 +7,12 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -102,4 +106,152 @@ func testContext(request *http.Request) *gin.Context {
 	context, _ := gin.CreateTestContext(httptest.NewRecorder())
 	context.Request = request
 	return context
+}
+
+func TestImageRequestLoggingSummarizesJSONAndMultipart(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var logBuf bytes.Buffer
+	handlerLogMu.Lock()
+	handlerLogOutput = &logBuf
+	handlerLogMu.Unlock()
+	defer func() {
+		handlerLogMu.Lock()
+		handlerLogOutput = nil
+		handlerLogMu.Unlock()
+	}()
+
+	// 1. JSON 请求：DataURL 与内联 Base64 摘要，且请求体可继续被 parseImageRequest 读取
+	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("png-data"))
+	rawB64 := base64.StdEncoding.EncodeToString([]byte("raw-b64"))
+	jsonPayload, _ := json.Marshal(map[string]any{
+		"prompt": "edit image",
+		"images": []any{dataURL, map[string]any{"b64_json": rawB64}, "https://cdn.example/keep.png"},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits?trace=1&trace=2", bytes.NewReader(jsonPayload))
+	req.RemoteAddr = "10.0.0.8:54321"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer raw-secret-token")
+
+	ctx := testContext(req)
+	logIncomingImageEndpointRequest(ctx)
+
+	// 验证 Body 已恢复，parseImageRequest 仍可正常解析
+	parsedReq, err := parseImageRequest(ctx)
+	if err != nil && !strings.Contains(err.Error(), "image_url") {
+		// https://cdn.example 在无网络测试下 decodeImage 会报错，仅验证未报 EOF
+		if strings.Contains(err.Error(), "EOF") {
+			t.Fatalf("body was not restored: %v", err)
+		}
+	}
+	_ = parsedReq
+
+	var logged map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &logged); err != nil {
+		t.Fatalf("invalid json log: %v\nraw: %s", err, logBuf.String())
+	}
+	if logged["event"] != "image_generation_incoming_request" || logged["path"] != "/v1/images/edits" {
+		t.Fatalf("unexpected log metadata: %#v", logged)
+	}
+	headers, _ := logged["headers"].(map[string]any)
+	if headers["Authorization"] != "Bearer raw-secret-token" {
+		t.Fatalf("Authorization header was altered: %#v", headers)
+	}
+	params, _ := logged["parameters"].(map[string]any)
+	imgs, _ := params["images"].([]any)
+	if len(imgs) != 3 {
+		t.Fatalf("summarized images = %#v", imgs)
+	}
+	firstImg, _ := imgs[0].(map[string]any)
+	if firstImg["type"] != "data_url" || firstImg["media_type"] != "data:image/png" {
+		t.Fatalf("first image summary = %#v", firstImg)
+	}
+	secondObj, _ := imgs[1].(map[string]any)
+	secondB64, _ := secondObj["b64_json"].(map[string]any)
+	if secondB64["type"] != "inline_image_data" {
+		t.Fatalf("second image summary = %#v", secondObj)
+	}
+	if imgs[2] != "https://cdn.example/keep.png" {
+		t.Fatalf("third image URL should remain intact: %#v", imgs[2])
+	}
+
+	// 2. Multipart 请求：记录表单字段与上传文件元信息，且不影响后续 parseImageRequest
+	logBuf.Reset()
+	var mpBody bytes.Buffer
+	writer := multipart.NewWriter(&mpBody)
+	_ = writer.WriteField("prompt", "multipart edit")
+	part, err := writer.CreateFormFile("image", "upload.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte("123456"))
+	_ = writer.Close()
+
+	mpReq := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &mpBody)
+	mpReq.Header.Set("Content-Type", writer.FormDataContentType())
+	mpCtx := testContext(mpReq)
+	logIncomingImageEndpointRequest(mpCtx)
+	mpParsed, err := parseImageRequest(mpCtx)
+	if err != nil || len(mpParsed.Images) != 1 || string(mpParsed.Images[0]) != "123456" {
+		t.Fatalf("parseImageRequest after multipart log failed: %v, images=%d", err, len(mpParsed.Images))
+	}
+	var mpLogged map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &mpLogged); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := mpLogged["files"].([]any)
+	if len(files) != 1 || files[0].(map[string]any)["filename"] != "upload.png" {
+		t.Fatalf("logged files = %#v", files)
+	}
+}
+
+func TestChatCompletionsRejectsImageRequestsAndLogs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var logBuf bytes.Buffer
+	handlerLogMu.Lock()
+	handlerLogOutput = &logBuf
+	handlerLogMu.Unlock()
+	defer func() {
+		handlerLogMu.Lock()
+		handlerLogOutput = nil
+		handlerLogMu.Unlock()
+	}()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	_ = os.WriteFile(cfgPath, []byte("api-key: test\nimage_model_name: gpt-image-2.6\n"), 0600)
+	t.Setenv("CHATGPT2API_AUTH_KEY", "")
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aiSvc := service.NewAIService(nil, nil, nil, nil, nil, cfg)
+	h := NewAIHandler(aiSvc, nil)
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{"image_model", map[string]any{"model": "gpt-image-2.6", "messages": []any{map[string]any{"role": "user", "content": "draw"}}}},
+		{"image_modality", map[string]any{"model": "auto", "modalities": []any{"text", "image"}, "messages": []any{map[string]any{"role": "user", "content": "draw"}}}},
+		{"image_tool", map[string]any{"model": "auto", "tools": []any{map[string]any{"type": "image_generation"}}, "messages": []any{map[string]any{"role": "user", "content": "draw"}}}},
+		{"image_tool_choice", map[string]any{"model": "auto", "tool_choice": map[string]any{"type": "image_generation"}, "messages": []any{map[string]any{"role": "user", "content": "draw"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logBuf.Reset()
+			raw, _ := json.Marshal(tc.body)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+			c.Request.Header.Set("Content-Type", "application/json")
+			h.chat(c)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body = %s", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "image generation is not supported on /v1/chat/completions") {
+				t.Fatalf("unexpected error body: %s", rec.Body.String())
+			}
+			if !strings.Contains(logBuf.String(), "image_generation_incoming_request") {
+				t.Fatalf("expected incoming image request log, got: %s", logBuf.String())
+			}
+		})
+	}
 }

@@ -13,22 +13,24 @@ import (
 )
 
 type Config struct {
-	APIKey         string          `yaml:"api-key" json:"-"`
-	DatabaseURL    string          `yaml:"-" json:"-"`
-	BaseURL        string          `yaml:"base_url" json:"base_url"`
-	Proxy          string          `yaml:"proxy" json:"proxy"`
-	SystemPrompt   string          `yaml:"global_system_prompt" json:"global_system_prompt"`
-	DefaultModel   string          `yaml:"default_upstream_model_name" json:"default_upstream_model_name"`
-	ThinkingEffort string          `yaml:"default_thinking_effort" json:"default_thinking_effort"`
-	ImageModelName string          `yaml:"image_model_name" json:"image_model_name"`
-	Account        AccountSettings `yaml:"account" json:"account"`
-	Image          ImageSettings   `yaml:"image" json:"image"`
-	ProxyRuntime   ProxyRuntime    `yaml:"proxy_runtime" json:"proxy_runtime"`
-	Cache          CacheSettings   `yaml:"chat_completion_cache" json:"chat_completion_cache"`
-	MaxUploadMB    int64           `yaml:"max_upload_mb" json:"max_upload_mb"`
-	Port           string          `yaml:"-" json:"-"`
-	Bind           string          `yaml:"-" json:"-"`
-	Version        string          `yaml:"-" json:"-"`
+	APIKey         string           `yaml:"api-key" json:"-"`
+	DatabaseURL    string           `yaml:"-" json:"-"`
+	BaseURL        string           `yaml:"base_url" json:"base_url"`
+	Proxy          string           `yaml:"proxy" json:"proxy"`
+	SystemPrompt   string           `yaml:"global_system_prompt" json:"global_system_prompt"`
+	DefaultModel   string           `yaml:"default_upstream_model_name" json:"default_upstream_model_name"`
+	ThinkingEffort string           `yaml:"default_thinking_effort" json:"default_thinking_effort"`
+	ImageModelName string           `yaml:"image_model_name" json:"image_model_name"`
+	Telegram       TelegramSettings `yaml:"telegram" json:"telegram"`
+	SensitiveWords []string         `yaml:"sensitive_words" json:"sensitive_words"`
+	Account        AccountSettings  `yaml:"account" json:"account"`
+	Image          ImageSettings    `yaml:"image" json:"image"`
+	ProxyRuntime   ProxyRuntime     `yaml:"proxy_runtime" json:"proxy_runtime"`
+	Cache          CacheSettings    `yaml:"chat_completion_cache" json:"chat_completion_cache"`
+	MaxUploadMB    int64            `yaml:"max_upload_mb" json:"max_upload_mb"`
+	Port           string           `yaml:"-" json:"-"`
+	Bind           string           `yaml:"-" json:"-"`
+	Version        string           `yaml:"-" json:"-"`
 	path           string
 	raw            map[string]any
 	mu             sync.RWMutex
@@ -36,6 +38,11 @@ type Config struct {
 
 // 未配置对外生图模型名称时使用的名称
 const defaultImageModelName = "gpt-image-2.6"
+
+type TelegramSettings struct {
+	BotToken string `yaml:"bot_token" json:"-"`
+	ChatID   string `yaml:"chat_id" json:"chat_id"`
+}
 
 type AccountSettings struct {
 	RefreshIntervalMinute int  `yaml:"refresh_interval_minute" json:"refresh_interval_minute"`
@@ -99,7 +106,7 @@ func Load(path string) (*Config, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
+	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, SensitiveWords: []string{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: false}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
 	if len(data) > 0 {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, err
@@ -111,6 +118,15 @@ func Load(path string) (*Config, error) {
 	if cfg.ImageModelName == "" {
 		cfg.ImageModelName = defaultImageModelName
 	}
+	cfg.Telegram.BotToken = strings.TrimSpace(cfg.Telegram.BotToken)
+	cfg.Telegram.ChatID = strings.TrimSpace(cfg.Telegram.ChatID)
+	if value := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")); value != "" {
+		cfg.Telegram.BotToken = value
+	}
+	if value := strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")); value != "" {
+		cfg.Telegram.ChatID = value
+	}
+	cfg.SensitiveWords = normalizeSensitiveWords(cfg.SensitiveWords)
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	if cfg.DatabaseURL == "" {
 		cfg.DatabaseURL = "sqlite:///" + filepath.Join("data", "chatgpt2api.db")
@@ -138,6 +154,37 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+func normalizeSensitiveWords(words []string) []string {
+	seen := make(map[string]struct{}, len(words))
+	result := make([]string, 0, len(words))
+	for _, word := range words {
+		word = strings.TrimSpace(word)
+		if word == "" {
+			continue
+		}
+		key := strings.ToLower(word)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, word)
+	}
+	return result
+}
+
+func MatchSensitiveWord(prompt string, words []string) string {
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return ""
+	}
+	for _, word := range normalizeSensitiveWords(words) {
+		if strings.EqualFold(prompt, word) {
+			return word
+		}
+	}
+	return ""
+}
+
 // validateBind 只接受裸的监听地址（IP 或主机名），端口必须通过 PORT 配置。
 // 否则 net.JoinHostPort 会把 "127.0.0.1:8080" 当成主机名，启动时只报难以理解的解析错误。
 func validateBind(value string) error {
@@ -157,6 +204,18 @@ func (c *Config) Public() map[string]any {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.publicLocked()
+}
+
+func (c *Config) TelegramSettings() TelegramSettings {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Telegram
+}
+
+func (c *Config) SensitiveWordList() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return append([]string(nil), c.SensitiveWords...)
 }
 
 func (c *Config) Update(values map[string]any) (map[string]any, error) {
@@ -183,6 +242,39 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 			account[key] = value
 			delete(values, field)
 		}
+	}
+	if value, ok := values["telegram"]; ok {
+		previous, _ := c.raw["telegram"].(map[string]any)
+		incoming, _ := value.(map[string]any)
+		next := map[string]any{}
+		if prevToken, ok := previous["bot_token"].(string); ok {
+			next["bot_token"] = strings.TrimSpace(prevToken)
+		} else {
+			next["bot_token"] = ""
+		}
+		if prevChatID, ok := previous["chat_id"]; ok && prevChatID != nil {
+			next["chat_id"] = strings.TrimSpace(fmt.Sprint(prevChatID))
+		} else {
+			next["chat_id"] = ""
+		}
+		if incoming != nil {
+			if clearToken, _ := incoming["clear_bot_token"].(bool); clearToken {
+				next["bot_token"] = ""
+			} else if rawToken, exists := incoming["bot_token"]; exists && rawToken != nil {
+				if token := strings.TrimSpace(fmt.Sprint(rawToken)); token != "" {
+					next["bot_token"] = token
+				}
+			}
+			if rawChatID, exists := incoming["chat_id"]; exists {
+				if rawChatID == nil {
+					next["chat_id"] = ""
+				} else {
+					next["chat_id"] = strings.TrimSpace(fmt.Sprint(rawChatID))
+				}
+			}
+		}
+		c.raw["telegram"] = next
+		delete(values, "telegram")
 	}
 	if value, ok := values["image_storage"]; ok {
 		if storage, ok := value.(map[string]any); ok {
@@ -217,6 +309,17 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	}
 	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache
 	c.ImageModelName = current.ImageModelName
+	if value := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")); value != "" {
+		c.Telegram.BotToken = value
+	} else {
+		c.Telegram.BotToken = strings.TrimSpace(current.Telegram.BotToken)
+	}
+	if value := strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")); value != "" {
+		c.Telegram.ChatID = value
+	} else {
+		c.Telegram.ChatID = strings.TrimSpace(current.Telegram.ChatID)
+	}
+	c.SensitiveWords = normalizeSensitiveWords(current.SensitiveWords)
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB
 	}
@@ -249,6 +352,11 @@ func (c *Config) publicLocked() map[string]any {
 	storage["has_webdav_password"] = c.Image.Storage.WebDAVPassword != ""
 	delete(storage, "webdav_password")
 	result["image_storage"] = storage
+	result["sensitive_words"] = append([]string{}, c.SensitiveWords...)
+	result["telegram"] = map[string]any{
+		"chat_id":       c.Telegram.ChatID,
+		"has_bot_token": c.Telegram.BotToken != "",
+	}
 	maskSecrets(result)
 	return result
 }
@@ -292,4 +400,3 @@ func preserveClearance(current any, incoming any) any {
 	delete(clearance, "has_cf_clearance")
 	return next
 }
-

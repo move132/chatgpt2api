@@ -1449,6 +1449,25 @@
                 <div class="setting-text"><div class="setting-name">任务结束后移除本地对话</div><p class="setting-desc">图片任务完成、失败或超时后，隐藏对应的对话记录。</p></div>
                 <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.remove_conversation_after_result === value }" @click="config.remove_conversation_after_result = value" x-text="label"></button></template></div>
               </div>
+              <div class="setting-row setting-row-block">
+                <div class="setting-text"><div class="setting-name">敏感词列表</div><p class="setting-desc">请求提示词去除首尾空白后与任意词条完全匹配时，直接返回备用图片。</p></div>
+                <textarea class="textarea textarea-sm mono" rows="5" x-model="sensitiveWordsText" @input="syncSensitiveWords()" placeholder="一行一个词条，完全匹配时返回备用图片"></textarea>
+              </div>
+            </div>
+
+            <!-- Telegram 推送 -->
+            <div x-show="tab === 'telegram'">
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">Bot Token</div><p class="setting-desc" x-text="config.telegram.clear_bot_token ? '保存后将清除已存 Bot Token。' : config.telegram.has_bot_token ? '已配置 Bot Token，留空保存不会清除；保存后不再显示原值。' : '填写后图片生成完成时自动异步推送到 Telegram。'"></p></div>
+                <div class="input-group">
+                  <input type="password" class="input input-sm mono" x-model="config.telegram.bot_token" @input="if (config.telegram.bot_token) config.telegram.clear_bot_token = false" autocomplete="new-password" placeholder="123456:ABC-DEF...">
+                  <button type="button" class="btn btn-sm" x-show="config.telegram.has_bot_token && !config.telegram.clear_bot_token && !config.telegram.bot_token" @click="config.telegram.clear_bot_token = true">清除</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">Chat ID</div><p class="setting-desc">接收图片的会话或频道 ID；留空时自动从最近发送给 Bot 的消息中解析。</p></div>
+                <input class="input input-sm mono" x-model="config.telegram.chat_id" placeholder="-1001234567890">
+              </div>
             </div>
 
             <!-- 图片存储 -->

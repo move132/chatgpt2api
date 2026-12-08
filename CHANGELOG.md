@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
++ [新增] 图片生成完成后支持异步推送图片及提示词到 Telegram Bot，支持 Base64、本地图片及 URL 媒体组发送，并可从更新消息自动解析 `chat_id`。
++ [新增] 新增敏感词完全匹配时的备用图片返回与 Base64 内存缓存处理，后台设置页增加 Telegram 推送与敏感词配置。
++ [新增] 新增图片请求参数、文件元信息与内联图片摘要的结构化诊断日志（`image_generation_incoming_request`）。
++ [调整] `/v1/chat/completions` 不再直接处理图片生成请求并返回 400 提示改用 `/v1/images/*`；默认管理员密钥置空要求部署时显式配置；GitHub Actions 支持 `feat-*` 分支发布镜像。
+
 ## 2.1.0 - 2026-11-22
 
 + [新增] 新增 `BIND_ADDR` 环境变量，可限制服务监听地址，留空保持监听全部网卡。

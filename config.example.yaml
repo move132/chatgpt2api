@@ -1,5 +1,5 @@
-# 认证密钥，调用 API 必须在请求头中携带 Bearer {api-key}
-api-key: chatgpt2api
+# 认证密钥（必填），部署前请在此处或通过 CHATGPT2API_AUTH_KEY 环境变量设置，调用 API 必须在请求头中携带 Bearer {api-key}
+api-key: ""
 
 # 全局代理地址，留空表示不启用（支持 HTTP/HTTPS/SOCKS5 等）
 proxy: ""
@@ -22,12 +22,20 @@ default_thinking_effort: auto
 # 单次请求体大小上限（MB），超出直接拒绝
 max_upload_mb: 50
 
+# 敏感词列表：请求内容与词条完全匹配（忽略首尾空格）时返回回退图片
+sensitive_words: []
+
+# Telegram 图片通知（也可通过 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 环境变量配置）
+telegram:
+  bot_token: ""
+  chat_id: ""
+
 # 账号与 Token 配置
 account:
   # 账号刷新间隔（分钟）
   refresh_interval_minute: 5
   # 是否自动移除无效账号
-  auto_remove_invalid: true
+  auto_remove_invalid: false
   # 对话结束后是否移除对应会话
   remove_conversation_after_result: false
 

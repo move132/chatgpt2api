@@ -1718,17 +1718,45 @@ Alpine.data("logs", () => {
 const SETTING_TABS = [
   { key: "global", label: "全局设置", fields: ["image_model_name", "default_upstream_model_name", "default_thinking_effort", "image_codex_model", "image_codex_image_model", "global_system_prompt"] },
   { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts"] },
-  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "remove_conversation_after_result"] },
+  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "remove_conversation_after_result", "sensitive_words"] },
+  { key: "telegram", label: "Telegram 推送", fields: ["telegram"] },
   { key: "storage", label: "图片存储", fields: ["image_storage"] },
   { key: "proxy", label: "网络代理", fields: ["proxy"] },
   { key: "clearance", label: "FlareSolverr", fields: ["proxy_runtime"] },
 ];
+
+function normalizeSettingsConfig(raw) {
+  const next = JSON.parse(JSON.stringify(raw));
+  next.sensitive_words = Array.isArray(next.sensitive_words) ? next.sensitive_words : [];
+  next.telegram = {
+    chat_id: next.telegram?.chat_id ?? "",
+    has_bot_token: Boolean(next.telegram?.has_bot_token),
+    bot_token: "",
+    clear_bot_token: false,
+  };
+  return next;
+}
+
+function parseSensitiveWords(text) {
+  const seen = new Set();
+  const list = [];
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const word = line.trim();
+    if (!word) continue;
+    const key = word.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push(word);
+  }
+  return list;
+}
 
 Alpine.data("settings", () => ({
   tabs: SETTING_TABS,
   tab: "global",
   config: null,
   saved: null,
+  sensitiveWordsText: "",
   busy: "",
   targetUrl: "https://chatgpt.com",
   results: {},
@@ -1755,12 +1783,17 @@ Alpine.data("settings", () => ({
   async load() {
     try {
       const { config } = await api("/api/settings");
-      this.config = config;
-      this.saved = JSON.parse(JSON.stringify(config));
+      this.config = normalizeSettingsConfig(config);
+      this.saved = JSON.parse(JSON.stringify(this.config));
+      this.sensitiveWordsText = this.config.sensitive_words.join("\n");
       this.results = {};
     } catch (error) {
       toast(error.message);
     }
+  },
+
+  syncSensitiveWords() {
+    this.config.sensitive_words = parseSensitiveWords(this.sensitiveWordsText);
   },
 
   async run(name, task) {
@@ -1784,6 +1817,7 @@ Alpine.data("settings", () => ({
 
   undo() {
     this.config = JSON.parse(JSON.stringify(this.saved));
+    this.sensitiveWordsText = this.config.sensitive_words.join("\n");
     this.results = {};
   },
 
@@ -1791,10 +1825,14 @@ Alpine.data("settings", () => ({
     const fields = SETTING_TABS.filter((item) => this.isDirty(item.key)).flatMap((item) => item.fields);
     if (!fields.length) return;
     const { config } = await api("/api/settings", { method: "POST", body: Object.fromEntries(fields.map((key) => [key, this.config[key]])) });
+    const normalized = normalizeSettingsConfig(config);
     fields.forEach((key) => {
-      this.config[key] = config[key];
-      this.saved[key] = JSON.parse(JSON.stringify(config[key]));
+      this.config[key] = normalized[key];
+      this.saved[key] = JSON.parse(JSON.stringify(normalized[key]));
     });
+    if (fields.includes("sensitive_words")) {
+      this.sensitiveWordsText = this.config.sensitive_words.join("\n");
+    }
   },
 
   testProxy() {
@@ -1848,7 +1886,7 @@ const docs = [
   },
   {
     title: "聊天补全", method: "POST", path: "/v1/chat/completions",
-    input: [["model", "string", "模型名，例如 gpt-6-mini，也可用于图片兼容场景。"], ["messages", "array", "OpenAI 兼容消息数组。"], ["stream", "boolean", "可选，是否流式返回。"], ["n", "number", "可选，图片兼容场景会解析为生成数量。"]],
+    input: [["model", "string", "模型名，例如 gpt-6-mini；图片生成请使用 /v1/images/generations 或 /v1/images/edits。"], ["messages", "array", "OpenAI 兼容消息数组。"], ["stream", "boolean", "可选，是否流式返回。"]],
     output: [["id", "string", "响应 ID。"], ["choices", "array", "OpenAI 兼容 choices。"], ["usage", "object", "可选，token 使用信息。"]],
     example: (base, key) => `curl ${base}/v1/chat/completions \\
   -H "Content-Type: application/json" \\
@@ -1857,7 +1895,7 @@ const docs = [
   },
   {
     title: "Responses", method: "POST", path: "/v1/responses",
-    input: [["model", "string", "模型名。"], ["input", "string | array | object", "用户输入，图片生成会从中解析提示词。"], ["tools", "array", "可选，传入 web_search 可开启联网搜索。"], ["stream", "boolean", "可选，是否流式返回。"]],
+    input: [["model", "string", "模型名。"], ["input", "string | array | object", "用户输入，图片生成会从中解析提示词。"], ["tools", "array", "可选，支持 web_search 联网搜索与 image_generation 图片生成。"], ["stream", "boolean", "可选，是否流式返回。"]],
     output: [["id", "string", "响应 ID。"], ["output", "array", "Responses 兼容输出。"], ["status", "string", "响应状态。"]],
     example: (base, key) => `curl ${base}/v1/responses \\
   -H "Content-Type: application/json" \\
