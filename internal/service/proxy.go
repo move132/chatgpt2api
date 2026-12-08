@@ -56,6 +56,7 @@ func (s *ProxyService) Client(accountProxy string, resource bool, upstream bool)
 				auth = &netproxy.Auth{User: parsed.User.Username(), Password: password}
 			}
 			if dialer, err := netproxy.SOCKS5("tcp", parsed.Host, auth, netproxy.Direct); err == nil {
+				transport.Proxy = nil
 				transport.DialContext = func(_ context.Context, network string, address string) (net.Conn, error) {
 					return dialer.Dial(network, address)
 				}

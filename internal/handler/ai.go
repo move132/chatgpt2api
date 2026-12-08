@@ -207,13 +207,13 @@ func (h *AIHandler) responses(c *gin.Context) {
 	if isImageGeneration {
 		logImageJSONRequest(c, body)
 	}
-	messages := protocol.MessagesFromInput(body["input"], body["instructions"])
-	if err := decodeMessageImages(c.Request.Context(), messages); err != nil {
+	rawMessages := protocol.MessagesFromInput(body["input"], body["instructions"])
+	if err := decodeMessageImages(c.Request.Context(), rawMessages); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
 	functionTools := hasFunctionTools(body["tools"])
-	messages = h.service.PrepareMessages(messages)
+	messages := h.service.PrepareMessages(rawMessages)
 	messages = protocol.WithToolPrompt(messages, body["tools"], body["tool_choice"])
 	stream, _ := body["stream"].(bool)
 	search := protocol.ResponseSearchRequested(body) && !protocol.HasUnsupportedTools(body["tools"], map[string]bool{"function": true, "image_generation": true, "web_search": true, "web_search_preview": true, "web_search_preview_2025_03_11": true})
@@ -228,7 +228,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", string(requestData), time.Now())
 	if isImageGeneration {
 		id, created := service.NewID("resp_"), time.Now().Unix()
-		request := imageRequestFromMessages(messages, model, body, requestBaseURL(c))
+		request := imageRequestFromMessages(rawMessages, model, body, requestBaseURL(c))
 		request.ResponseFormat = "b64_json"
 		results, err := h.service.Images(c.Request.Context(), request, callLog)
 		if err != nil {
@@ -991,6 +991,9 @@ func imageRequestFromMessages(messages []map[string]any, model string, body map[
 	images := [][]byte{}
 	names, mimeTypes := []string{}, []string{}
 	for _, message := range messages {
+		if role, _ := message["role"].(string); role == "system" {
+			continue
+		}
 		switch content := message["content"].(type) {
 		case string:
 			prompt.WriteString(content)

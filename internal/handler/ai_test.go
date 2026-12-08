@@ -255,3 +255,14 @@ func TestChatCompletionsRejectsImageRequestsAndLogs(t *testing.T) {
 		})
 	}
 }
+
+func TestImageRequestFromMessagesSkipsSystemPrompt(t *testing.T) {
+	messages := []map[string]any{
+		{"role": "system", "content": "You are a helpful assistant"},
+		{"role": "user", "content": "敏感词"},
+	}
+	req := imageRequestFromMessages(messages, "gpt-4.1", map[string]any{}, "http://localhost:3000")
+	if req.Prompt != "敏感词" {
+		t.Fatalf("Prompt = %q, want %q", req.Prompt, "敏感词")
+	}
+}

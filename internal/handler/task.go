@@ -66,6 +66,7 @@ func (h *TaskHandler) imageEdit(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("image file or image_url is required"))
 		return
 	}
+	request.ResponseFormat = "url"
 	item, err := h.service.SubmitImage(c.Request.Context(), identity(c), request, request.HistoryID, request.TurnID, "image_edit")
 	writeTask(c, item, err)
 }

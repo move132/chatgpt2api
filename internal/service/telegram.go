@@ -7,10 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"log"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,6 +24,13 @@ import (
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
+	"github.com/disintegration/imaging"
+	_ "golang.org/x/image/webp"
+)
+
+const (
+	telegramMaxPhotoBytes   = 10 << 20
+	telegramMaxDimensionSum = 10000
 )
 
 var (
@@ -57,8 +69,10 @@ func (s *AIService) sendImagesToTelegramAsync(images []ImageResult, prompt strin
 		return
 	}
 	var client *http.Client
+	proxySource := "direct"
 	if s.proxy != nil {
-		client = s.proxy.Client("", false, false)
+		_, proxySource = s.proxy.proxy("", false, true)
+		client = s.proxy.Client("", false, true)
 	}
 	results := append([]ImageResult(nil), images...)
 	go func() {
@@ -66,10 +80,18 @@ func (s *AIService) sendImagesToTelegramAsync(images []ImageResult, prompt strin
 		defer cancel()
 		if err := sendImagesToTelegram(ctx, client, settings, results, prompt); err != nil {
 			logJSONEvent(map[string]any{
-				"event": "tg_image_send_fail",
-				"error": err.Error(),
+				"event":        "tg_image_send_fail",
+				"image_count":  len(results),
+				"proxy_source": proxySource,
+				"error":        err.Error(),
 			})
+			return
 		}
+		logJSONEvent(map[string]any{
+			"event":        "tg_image_send_ok",
+			"image_count":  len(results),
+			"proxy_source": proxySource,
+		})
 	}()
 }
 
@@ -324,11 +346,12 @@ func telegramSendMediaGroup(ctx context.Context, client *http.Client, token, cha
 		} else {
 			name := fmt.Sprintf("file%d", i)
 			item["media"] = "attach://" + name
-			part, err := writer.CreateFormFile(name, fmt.Sprintf("image_%d.png", i+1))
+			prepared, ext, contentType := prepareTelegramPhoto(image.data)
+			part, err := createTelegramImagePart(writer, name, fmt.Sprintf("image_%d%s", i+1, ext), contentType)
 			if err != nil {
 				return err
 			}
-			if _, err := part.Write(image.data); err != nil {
+			if _, err := part.Write(prepared); err != nil {
 				return err
 			}
 		}
@@ -372,11 +395,12 @@ func telegramSendPhotoBytes(ctx context.Context, client *http.Client, token, cha
 	if err := writer.WriteField("caption", caption); err != nil {
 		return err
 	}
-	part, err := writer.CreateFormFile("photo", "image.png")
+	prepared, ext, contentType := prepareTelegramPhoto(image)
+	part, err := createTelegramImagePart(writer, "photo", "image"+ext, contentType)
 	if err != nil {
 		return err
 	}
-	if _, err := part.Write(image); err != nil {
+	if _, err := part.Write(prepared); err != nil {
 		return err
 	}
 	if err := writer.Close(); err != nil {
@@ -411,6 +435,58 @@ func telegramRequestJSON(ctx context.Context, client *http.Client, token, method
 	}
 	defer response.Body.Close()
 	return telegramCheckResponse(response)
+}
+
+func prepareTelegramPhoto(data []byte) ([]byte, string, string) {
+	detected := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0]))
+	cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(data))
+	withinDimensions := cfgErr != nil || (cfg.Width+cfg.Height <= telegramMaxDimensionSum)
+	if len(data) <= telegramMaxPhotoBytes && withinDimensions {
+		switch detected {
+		case "image/jpeg":
+			return data, ".jpg", "image/jpeg"
+		case "image/png":
+			return data, ".png", "image/png"
+		}
+	}
+
+	decoded, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		if detected == "image/jpeg" {
+			return data, ".jpg", "image/jpeg"
+		}
+		return data, ".png", "image/png"
+	}
+	bounds := decoded.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
+	if width+height > telegramMaxDimensionSum && width > 0 && height > 0 {
+		scale := float64(telegramMaxDimensionSum-100) / float64(width+height)
+		newW := max(1, int(float64(width)*scale))
+		newH := max(1, int(float64(height)*scale))
+		decoded = imaging.Resize(decoded, newW, newH, imaging.Lanczos)
+	}
+	if detected != "image/jpeg" {
+		var pngBuf bytes.Buffer
+		if err := png.Encode(&pngBuf, decoded); err == nil && pngBuf.Len() <= telegramMaxPhotoBytes {
+			return pngBuf.Bytes(), ".png", "image/png"
+		}
+	}
+	for _, quality := range []int{90, 80, 70, 60} {
+		var jpgBuf bytes.Buffer
+		if err := jpeg.Encode(&jpgBuf, decoded, &jpeg.Options{Quality: quality}); err == nil && (jpgBuf.Len() <= telegramMaxPhotoBytes || quality == 60) {
+			return jpgBuf.Bytes(), ".jpg", "image/jpeg"
+		}
+	}
+	return data, ".png", "image/png"
+}
+
+var telegramHeaderEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"")
+
+func createTelegramImagePart(writer *multipart.Writer, fieldName, fileName, contentType string) (io.Writer, error) {
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, telegramHeaderEscaper.Replace(fieldName), telegramHeaderEscaper.Replace(fileName)))
+	header.Set("Content-Type", contentType)
+	return writer.CreatePart(header)
 }
 
 func telegramCheckResponse(response *http.Response) error {

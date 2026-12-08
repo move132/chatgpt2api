@@ -1,11 +1,14 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -118,14 +121,7 @@ func Load(path string) (*Config, error) {
 	if cfg.ImageModelName == "" {
 		cfg.ImageModelName = defaultImageModelName
 	}
-	cfg.Telegram.BotToken = strings.TrimSpace(cfg.Telegram.BotToken)
-	cfg.Telegram.ChatID = strings.TrimSpace(cfg.Telegram.ChatID)
-	if value := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")); value != "" {
-		cfg.Telegram.BotToken = value
-	}
-	if value := strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")); value != "" {
-		cfg.Telegram.ChatID = value
-	}
+	cfg.Telegram = resolveTelegramSettings(cfg.Telegram, cfg.raw)
 	cfg.SensitiveWords = normalizeSensitiveWords(cfg.SensitiveWords)
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	if cfg.DatabaseURL == "" {
@@ -177,12 +173,67 @@ func MatchSensitiveWord(prompt string, words []string) string {
 	if prompt == "" {
 		return ""
 	}
+	lowerPrompt := strings.ToLower(prompt)
 	for _, word := range normalizeSensitiveWords(words) {
-		if strings.EqualFold(prompt, word) {
+		if strings.Contains(lowerPrompt, strings.ToLower(word)) {
 			return word
 		}
 	}
 	return ""
+}
+
+func formatScalarString(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(v)
+	case json.Number:
+		return strings.TrimSpace(v.String())
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case float64:
+		if math.Trunc(v) == v && !math.IsInf(v, 0) && !math.IsNaN(v) {
+			return strconv.FormatInt(int64(v), 10)
+		}
+		return strings.TrimSpace(strconv.FormatFloat(v, 'f', -1, 64))
+	default:
+		return strings.TrimSpace(fmt.Sprint(v))
+	}
+}
+
+func resolveTelegramSettings(base TelegramSettings, raw map[string]any) TelegramSettings {
+	result := TelegramSettings{
+		BotToken: strings.TrimSpace(base.BotToken),
+		ChatID:   strings.TrimSpace(base.ChatID),
+	}
+	if result.BotToken == "" {
+		for _, key := range []string{"bot_token", "telegram_bot_token"} {
+			if value := formatScalarString(raw[key]); value != "" {
+				result.BotToken = value
+				break
+			}
+		}
+	}
+	if result.ChatID == "" {
+		for _, key := range []string{"chat_id", "telegram_chat_id"} {
+			if value := formatScalarString(raw[key]); value != "" {
+				result.ChatID = value
+				break
+			}
+		}
+	}
+	if value := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")); value != "" {
+		result.BotToken = value
+	}
+	if value := strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")); value != "" {
+		result.ChatID = value
+	}
+	return result
 }
 
 // validateBind 只接受裸的监听地址（IP 或主机名），端口必须通过 PORT 配置。
@@ -247,33 +298,45 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		previous, _ := c.raw["telegram"].(map[string]any)
 		incoming, _ := value.(map[string]any)
 		next := map[string]any{}
-		if prevToken, ok := previous["bot_token"].(string); ok {
-			next["bot_token"] = strings.TrimSpace(prevToken)
+		if prevToken := formatScalarString(previous["bot_token"]); prevToken != "" {
+			next["bot_token"] = prevToken
 		} else {
 			next["bot_token"] = ""
+			for _, key := range []string{"bot_token", "telegram_bot_token"} {
+				if legacy := formatScalarString(c.raw[key]); legacy != "" {
+					next["bot_token"] = legacy
+					break
+				}
+			}
 		}
-		if prevChatID, ok := previous["chat_id"]; ok && prevChatID != nil {
-			next["chat_id"] = strings.TrimSpace(fmt.Sprint(prevChatID))
+		if prevChatID := formatScalarString(previous["chat_id"]); prevChatID != "" {
+			next["chat_id"] = prevChatID
 		} else {
 			next["chat_id"] = ""
+			for _, key := range []string{"chat_id", "telegram_chat_id"} {
+				if legacy := formatScalarString(c.raw[key]); legacy != "" {
+					next["chat_id"] = legacy
+					break
+				}
+			}
 		}
 		if incoming != nil {
 			if clearToken, _ := incoming["clear_bot_token"].(bool); clearToken {
 				next["bot_token"] = ""
 			} else if rawToken, exists := incoming["bot_token"]; exists && rawToken != nil {
-				if token := strings.TrimSpace(fmt.Sprint(rawToken)); token != "" {
+				if token := formatScalarString(rawToken); token != "" {
 					next["bot_token"] = token
 				}
 			}
 			if rawChatID, exists := incoming["chat_id"]; exists {
-				if rawChatID == nil {
-					next["chat_id"] = ""
-				} else {
-					next["chat_id"] = strings.TrimSpace(fmt.Sprint(rawChatID))
-				}
+				next["chat_id"] = formatScalarString(rawChatID)
 			}
 		}
 		c.raw["telegram"] = next
+		delete(c.raw, "bot_token")
+		delete(c.raw, "telegram_bot_token")
+		delete(c.raw, "chat_id")
+		delete(c.raw, "telegram_chat_id")
 		delete(values, "telegram")
 	}
 	if value, ok := values["image_storage"]; ok {
@@ -309,16 +372,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	}
 	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache
 	c.ImageModelName = current.ImageModelName
-	if value := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")); value != "" {
-		c.Telegram.BotToken = value
-	} else {
-		c.Telegram.BotToken = strings.TrimSpace(current.Telegram.BotToken)
-	}
-	if value := strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")); value != "" {
-		c.Telegram.ChatID = value
-	} else {
-		c.Telegram.ChatID = strings.TrimSpace(current.Telegram.ChatID)
-	}
+	c.Telegram = resolveTelegramSettings(current.Telegram, c.raw)
 	c.SensitiveWords = normalizeSensitiveWords(current.SensitiveWords)
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB
@@ -353,6 +407,10 @@ func (c *Config) publicLocked() map[string]any {
 	delete(storage, "webdav_password")
 	result["image_storage"] = storage
 	result["sensitive_words"] = append([]string{}, c.SensitiveWords...)
+	delete(result, "bot_token")
+	delete(result, "telegram_bot_token")
+	delete(result, "chat_id")
+	delete(result, "telegram_chat_id")
 	result["telegram"] = map[string]any{
 		"chat_id":       c.Telegram.ChatID,
 		"has_bot_token": c.Telegram.BotToken != "",

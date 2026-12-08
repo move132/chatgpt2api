@@ -22,7 +22,7 @@ default_thinking_effort: auto
 # 单次请求体大小上限（MB），超出直接拒绝
 max_upload_mb: 50
 
-# 敏感词列表：请求内容与词条完全匹配（忽略首尾空格）时返回回退图片
+# 敏感词列表：提示词命中任意关键词（不区分大小写）时直接返回回退图片
 sensitive_words: []
 
 # Telegram 图片通知（也可通过 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 环境变量配置）

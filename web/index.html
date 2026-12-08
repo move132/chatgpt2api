@@ -1450,8 +1450,8 @@
                 <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.remove_conversation_after_result === value }" @click="config.remove_conversation_after_result = value" x-text="label"></button></template></div>
               </div>
               <div class="setting-row setting-row-block">
-                <div class="setting-text"><div class="setting-name">敏感词列表</div><p class="setting-desc">请求提示词去除首尾空白后与任意词条完全匹配时，直接返回备用图片。</p></div>
-                <textarea class="textarea textarea-sm mono" rows="5" x-model="sensitiveWordsText" @input="syncSensitiveWords()" placeholder="一行一个词条，完全匹配时返回备用图片"></textarea>
+                <div class="setting-text"><div class="setting-name">敏感词列表</div><p class="setting-desc">提示词命中任意词条（不区分大小写）时，直接返回备用图片。</p></div>
+                <textarea class="textarea textarea-sm mono" rows="5" x-model="sensitiveWordsText" @input="syncSensitiveWords()" placeholder="一行一个关键词，命中时返回备用图片"></textarea>
               </div>
             </div>
 
