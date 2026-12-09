@@ -14,28 +14,38 @@
   --palette-gray-300: #d9d9de;
   --palette-gray-400: #a1a1aa;
   --palette-gray-500: #71717a;
-  --palette-gray-600: #52525b;
   --palette-gray-700: #3f3f46;
-  --palette-gray-800: #27272a;
-  --palette-gray-850: #222226;
   --palette-gray-900: #18181b;
-  --palette-gray-950: #0c0c0e;
   --palette-green-50: #ecfdf3;
   --palette-green-500: #16a34a;
-  --palette-green-400: #22c55e;
-  --palette-green-350: #4ade80;
   --palette-green-300: #86d9a6;
   --palette-amber-50: #fff8eb;
   --palette-amber-500: #d97706;
-  --palette-amber-400: #f59e0b;
   --palette-red-50: #fef2f2;
   --palette-red-500: #dc2626;
-  --palette-red-400: #f87171;
   --palette-blue-50: #eff5ff;
   --palette-blue-500: #2563eb;
-  --palette-blue-400: #3b82f6;
   --palette-violet-500: #8b7cf6;
-  --palette-violet-400: #a78bfa;
+
+  /* 暗色色板：抬升深炭灰基底并降低文字反差与彩色饱和度，避免眩光 */
+  --palette-dark-code: #151518;
+  --palette-dark-surface: #1c1c1f;
+  --palette-dark-muted: #242428;
+  --palette-dark-chip: #2b2b30;
+  --palette-dark-hover: #2e2e34;
+  --palette-dark-raised: #35353c;
+  --palette-dark-border-strong: #404049;
+  --palette-dark-knob: #eaecef;
+  --palette-dark-text: #dcdce0;
+  --palette-dark-text-secondary: #b4b4be;
+  --palette-dark-text-muted: #8e8e99;
+  --palette-dark-text-subtle: #6e6e78;
+  --palette-dark-green: #479e6d;
+  --palette-dark-chart-green: #5bb381;
+  --palette-dark-amber: #cc913d;
+  --palette-dark-red: #d46666;
+  --palette-dark-blue: #5b8bd9;
+  --palette-dark-violet: #9b8cf2;
 
   /* 语义色：页面只使用这一层 */
   --color-surface: var(--palette-white);
@@ -164,43 +174,43 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --color-surface: var(--palette-gray-950);
-  --color-surface-muted: var(--palette-gray-900);
-  --color-surface-chip: var(--palette-gray-850);
-  --color-surface-hover: var(--palette-gray-800);
-  --color-surface-raised: var(--palette-gray-800);
-  --color-surface-inverse: var(--palette-gray-100);
-  --color-code-bg: var(--palette-gray-900);
-  --color-code-text: var(--palette-gray-100);
-  --color-border: var(--palette-gray-800);
-  --color-border-strong: var(--palette-gray-700);
-  --color-text: var(--palette-gray-100);
-  --color-text-secondary: var(--palette-gray-300);
-  --color-text-muted: var(--palette-gray-400);
-  --color-text-subtle: var(--palette-gray-500);
-  --color-text-inverse: var(--palette-gray-900);
-  --color-success: var(--palette-green-400);
-  --color-success-soft: rgb(34 197 94 / 16%);
-  --color-warning: var(--palette-amber-400);
-  --color-warning-soft: rgb(245 158 11 / 16%);
-  --color-danger: var(--palette-red-400);
-  --color-danger-soft: rgb(248 113 113 / 16%);
-  --color-info: var(--palette-blue-400);
-  --color-info-soft: rgb(59 130 246 / 16%);
-  --color-overlay: rgb(0 0 0 / 64%);
-  --color-scrim: rgb(0 0 0 / 90%);
-  --color-selection: rgb(255 255 255 / 18%);
-  --color-shimmer: rgb(255 255 255 / 10%);
+  --color-surface: var(--palette-dark-surface);
+  --color-surface-muted: var(--palette-dark-muted);
+  --color-surface-chip: var(--palette-dark-chip);
+  --color-surface-hover: var(--palette-dark-hover);
+  --color-surface-raised: var(--palette-dark-raised);
+  --color-surface-inverse: var(--palette-dark-text);
+  --color-code-bg: var(--palette-dark-code);
+  --color-code-text: var(--palette-dark-text);
+  --color-border: var(--palette-dark-hover);
+  --color-border-strong: var(--palette-dark-border-strong);
+  --color-text: var(--palette-dark-text);
+  --color-text-secondary: var(--palette-dark-text-secondary);
+  --color-text-muted: var(--palette-dark-text-muted);
+  --color-text-subtle: var(--palette-dark-text-subtle);
+  --color-text-inverse: var(--palette-dark-surface);
+  --color-success: var(--palette-dark-green);
+  --color-success-soft: rgb(71 158 109 / 15%);
+  --color-warning: var(--palette-dark-amber);
+  --color-warning-soft: rgb(204 145 61 / 15%);
+  --color-danger: var(--palette-dark-red);
+  --color-danger-soft: rgb(212 102 102 / 15%);
+  --color-info: var(--palette-dark-blue);
+  --color-info-soft: rgb(91 139 217 / 15%);
+  --color-overlay: rgb(0 0 0 / 56%);
+  --color-scrim: rgb(9 9 11 / 88%);
+  --color-selection: rgb(255 255 255 / 14%);
+  --color-shimmer: rgb(255 255 255 / 8%);
 
-  --chart-1: var(--palette-green-350);
-  --chart-2: var(--palette-red-400);
-  --chart-3: var(--palette-gray-600);
-  --chart-4: var(--palette-violet-400);
-  --chart-grid: var(--palette-gray-800);
+  --chart-1: var(--palette-dark-chart-green);
+  --chart-2: var(--palette-dark-red);
+  --chart-3: var(--palette-dark-border-strong);
+  --chart-4: var(--palette-dark-violet);
+  --chart-grid: var(--palette-dark-hover);
 
-  --shadow-popover: 0 12px 32px -12px rgb(0 0 0 / 64%), 0 0 0 1px var(--color-border);
-  --shadow-dialog: 0 24px 64px -24px rgb(0 0 0 / 72%), 0 0 0 1px var(--color-border);
-  --shadow-tab: 0 1px 2px rgb(0 0 0 / 28%);
+  --shadow-popover: 0 12px 32px -12px rgb(0 0 0 / 56%), 0 0 0 1px var(--color-border);
+  --shadow-dialog: 0 24px 64px -24px rgb(0 0 0 / 64%), 0 0 0 1px var(--color-border);
+  --shadow-tab: 0 1px 2px rgb(0 0 0 / 24%);
 
   --color-base-100: var(--color-surface);
   --color-base-200: var(--color-surface-muted);
@@ -208,17 +218,17 @@
   --color-base-content: var(--color-text);
   --color-primary: var(--color-surface-inverse);
   --color-primary-content: var(--color-text-inverse);
-  --color-secondary: var(--palette-violet-400);
-  --color-secondary-content: var(--palette-gray-900);
+  --color-secondary: var(--palette-dark-violet);
+  --color-secondary-content: var(--palette-dark-code);
   --color-accent: var(--color-success);
-  --color-accent-content: var(--palette-white);
-  --color-neutral: var(--palette-gray-300);
-  --color-neutral-content: var(--palette-gray-900);
-  --color-info-content: var(--palette-white);
-  --color-success-content: var(--palette-white);
-  --color-warning-content: var(--palette-gray-900);
+  --color-accent-content: var(--palette-dark-knob);
+  --color-neutral: var(--palette-dark-text-secondary);
+  --color-neutral-content: var(--palette-dark-code);
+  --color-info-content: var(--palette-dark-knob);
+  --color-success-content: var(--palette-dark-knob);
+  --color-warning-content: var(--palette-dark-code);
   --color-error: var(--color-danger);
-  --color-error-content: var(--palette-white);
+  --color-error-content: var(--palette-dark-knob);
 }
 
 /* 连续圆角（超椭圆）：浏览器支持时启用，同时放大半径保持与普通圆角相同的视觉尺寸 */
@@ -2114,6 +2124,10 @@ button.nav-item {
 
 .logs-bar {
   height: 4px;
+}
+
+:root[data-theme="dark"] .logs-bar {
+  opacity: 0.7;
 }
 
 .logs-thumb {
