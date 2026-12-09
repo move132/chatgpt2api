@@ -3,7 +3,16 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/basketikun/chatgpt2api/internal/config"
+	fhttp "github.com/bogdanfinn/fhttp"
+	tls_client "github.com/bogdanfinn/tls-client"
 )
 
 func TestConvertThinkingEffort(t *testing.T) {
@@ -217,4 +226,174 @@ func TestConversationAttachments(t *testing.T) {
 	if len(uploadIDs) != 3 || uploadIDs[0] != "file_a" || uploadIDs[2] != "file_c" {
 		t.Fatalf("uploadIDs = %v", uploadIDs)
 	}
+}
+
+func TestInspectImageConversationCases(t *testing.T) {
+	refusal := "非常抱歉，生成的图片可能违反了关于裸露、色情或情色内容的防护限制。如果你认为此判断有误，请重试或修改提示语。"
+
+	t.Run("success_with_generated_image", func(t *testing.T) {
+		detail := map[string]any{"messages": []any{
+			map[string]any{"author": map[string]any{"role": "user"}, "content": map[string]any{"parts": []any{"画一只猫"}}},
+			map[string]any{"author": map[string]any{"role": "tool", "name": "t2uay3k.sj1i4kz"}, "status": "finished_successfully", "content": map[string]any{"parts": []any{
+				map[string]any{"content_type": "image_asset_pointer", "asset_pointer": "sediment://file_00000000112233445566778899aabbcc", "metadata": map[string]any{"generation": map[string]any{"gen_id": "g1"}}},
+			}}},
+		}}
+		ids, pending, err := inspectImageConversation(detail)
+		if err != nil || pending || len(ids) != 1 || ids[0] != "file_00000000112233445566778899aabbcc" {
+			t.Fatalf("ids=%v pending=%v err=%v", ids, pending, err)
+		}
+	})
+
+	t.Run("post_generation_chinese_policy_refusal_aborts", func(t *testing.T) {
+		detail := map[string]any{"messages": []any{
+			map[string]any{"author": map[string]any{"role": "user"}, "content": map[string]any{"parts": []any{"prompt"}}},
+			map[string]any{"author": map[string]any{"role": "assistant"}, "metadata": map[string]any{"image_gen_async": true}, "channel": "commentary", "content": map[string]any{"parts": []any{`{"size":"1024x1024","n":1}`}}},
+			map[string]any{"author": map[string]any{"role": "assistant"}, "status": "finished_successfully", "end_turn": true, "channel": "final", "content": map[string]any{"parts": []any{refusal}}},
+		}}
+		ids, pending, err := inspectImageConversation(detail)
+		var genErr *ImageGenerationError
+		if len(ids) != 0 || pending || !errors.As(err, &genErr) || !genErr.PolicyViolation {
+			t.Fatalf("ids=%v pending=%v err=%v", ids, pending, err)
+		}
+	})
+
+	t.Run("async_image_generation_with_progress_text_stays_pending", func(t *testing.T) {
+		detail := map[string]any{"messages": []any{
+			map[string]any{"author": map[string]any{"role": "user"}, "content": map[string]any{"parts": []any{"画一片森林"}}},
+			map[string]any{"author": map[string]any{"role": "assistant"}, "recipient": "t2uay3k.sj1i4kz", "channel": "commentary", "content": map[string]any{"parts": []any{`{"prompt":"forest","size":"1024x1024"}`}}},
+			map[string]any{"author": map[string]any{"role": "tool", "name": "t2uay3k.sj1i4kz"}, "metadata": map[string]any{"image_gen_async": true}, "status": "finished_successfully", "content": map[string]any{"parts": []any{"Async generation started"}}},
+			map[string]any{"author": map[string]any{"role": "assistant"}, "channel": "final", "status": "finished_successfully", "end_turn": true, "content": map[string]any{"parts": []any{"正在为您生成图片，请稍候。"}}},
+		}}
+		ids, pending, err := inspectImageConversation(detail)
+		if err != nil || !pending || len(ids) != 0 {
+			t.Fatalf("expected pending=true err=nil, got ids=%v pending=%v err=%v", ids, pending, err)
+		}
+	})
+
+	t.Run("sync_tool_failure_without_async_aborts_immediately", func(t *testing.T) {
+		detail := map[string]any{"messages": []any{
+			map[string]any{"author": map[string]any{"role": "user"}, "content": map[string]any{"parts": []any{"画一只鸟"}}},
+			map[string]any{"author": map[string]any{"role": "assistant"}, "recipient": "t2uay3k.sj1i4kz", "channel": "commentary", "content": map[string]any{"parts": []any{`{"prompt":"bird","size":"1024x1024","n":1}`}}},
+			map[string]any{"author": map[string]any{"role": "tool", "name": "t2uay3k.sj1i4kz"}, "status": "finished_successfully", "content": map[string]any{"content_type": "text", "parts": []any{"Error: internal rendering backend unavailable"}}},
+		}}
+		_, pending, err := inspectImageConversation(detail)
+		var genErr *ImageGenerationError
+		if pending || !errors.As(err, &genErr) || genErr.PolicyViolation {
+			t.Fatalf("expected immediate non-policy tool failure, got pending=%v err=%v", pending, err)
+		}
+	})
+
+	t.Run("no_tool_invoked_plain_text_completion_aborts", func(t *testing.T) {
+		detail := map[string]any{"messages": []any{
+			map[string]any{"author": map[string]any{"role": "user"}, "content": map[string]any{"parts": []any{"画图"}}},
+			map[string]any{"author": map[string]any{"role": "assistant"}, "channel": "final", "status": "finished_successfully", "end_turn": true, "content": map[string]any{"parts": []any{"这里是文字说明而非图片"}}},
+		}}
+		_, pending, err := inspectImageConversation(detail)
+		if pending || err == nil {
+			t.Fatalf("expected non-pending failure, got pending=%v err=%v", pending, err)
+		}
+	})
+}
+
+type mockTLSClient struct {
+	tls_client.HttpClient
+	do func(*fhttp.Request) (*fhttp.Response, error)
+}
+
+func (m mockTLSClient) Do(req *fhttp.Request) (*fhttp.Response, error) {
+	return m.do(req)
+}
+
+type mockClientProvider struct {
+	do func(*fhttp.Request) (*fhttp.Response, error)
+}
+
+func (p mockClientProvider) TLSClient(string, bool, ...int) (tls_client.HttpClient, error) {
+	return mockTLSClient{do: p.do}, nil
+}
+
+func (p mockClientProvider) UpstreamClearance(context.Context, string) (string, map[string]string) {
+	return "", nil
+}
+
+func TestPollImagesAbortsImmediatelyWhenAsyncGenerationFails(t *testing.T) {
+	var calls atomic.Int32
+	refusal := "非常抱歉，生成的图片可能违反了关于裸露、色情或情色内容的防护限制。如果你认为此判断有误，请重试或修改提示语。"
+	provider := mockClientProvider{do: func(req *fhttp.Request) (*fhttp.Response, error) {
+		count := calls.Add(1)
+		var payload map[string]any
+		if count == 1 {
+			payload = map[string]any{"messages": []any{
+				map[string]any{"author": map[string]any{"role": "user"}, "content": map[string]any{"parts": []any{"test"}}},
+				map[string]any{"author": map[string]any{"role": "tool", "name": "t2uay3k.sj1i4kz"}, "metadata": map[string]any{"image_gen_async": true}, "status": "in_progress"},
+			}}
+		} else {
+			payload = map[string]any{"messages": []any{
+				map[string]any{"author": map[string]any{"role": "user"}, "content": map[string]any{"parts": []any{"test"}}},
+				map[string]any{"author": map[string]any{"role": "assistant"}, "channel": "final", "status": "finished_successfully", "end_turn": true, "content": map[string]any{"parts": []any{refusal}}},
+			}}
+		}
+		raw, _ := json.Marshal(payload)
+		return &fhttp.Response{
+			StatusCode: 200,
+			Body:       io.NopCloser(strings.NewReader(string(raw))),
+			Header:     fhttp.Header{"Content-Type": []string{"application/json"}},
+		}, nil
+	}}
+	cfg := &config.Config{Image: config.ImageSettings{PollTimeoutSeconds: 300, PollIntervalSeconds: 0.02, PollInitialWaitSeconds: 0.01}}
+	client := NewOpenAIBackendAPI("token", "", provider, cfg)
+
+	start := time.Now()
+	_, err := client.PollImages(context.Background(), "conv_async_fail")
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("PollImages did not abort immediately, took %v", elapsed)
+	}
+	var genErr *ImageGenerationError
+	if !errors.As(err, &genErr) || !genErr.PolicyViolation {
+		t.Fatalf("expected PolicyViolation ImageGenerationError, got %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected exactly 2 poll requests, got %d", calls.Load())
+	}
+}
+
+func TestCodexReadImageAbortsImmediatelyOnFailures(t *testing.T) {
+	api := &CodexAPI{}
+
+	t.Run("response_failed_policy_violation", func(t *testing.T) {
+		stream := `data: {"type":"response.failed","response":{"error":{"code":"content_policy_violation","message":"Your request was rejected as a result of our safety system."}}}` + "\n"
+		_, err := api.ReadImage(&panicAfterReader{reader: strings.NewReader(stream)})
+		var genErr *ImageGenerationError
+		if !errors.As(err, &genErr) || !genErr.PolicyViolation {
+			t.Fatalf("expected policy violation, got %v", err)
+		}
+	})
+
+	t.Run("response_incomplete_content_filter", func(t *testing.T) {
+		stream := `data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}` + "\n"
+		_, err := api.ReadImage(&panicAfterReader{reader: strings.NewReader(stream)})
+		var genErr *ImageGenerationError
+		if !errors.As(err, &genErr) || !genErr.PolicyViolation {
+			t.Fatalf("expected content_filter policy violation, got %v", err)
+		}
+	})
+
+	t.Run("output_item_failed_server_error", func(t *testing.T) {
+		stream := `data: {"type":"response.output_item.done","item":{"type":"image_generation_call","status":"failed","error":{"code":"server_error","message":"Image backend crashed"}}}` + "\n"
+		_, err := api.ReadImage(&panicAfterReader{reader: strings.NewReader(stream)})
+		var genErr *ImageGenerationError
+		if !errors.As(err, &genErr) || genErr.PolicyViolation {
+			t.Fatalf("expected non-policy ImageGenerationError, got %v", err)
+		}
+	})
+
+	t.Run("response_completed_without_image_aborts_before_eof", func(t *testing.T) {
+		stream := `data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"非常抱歉，生成的图片可能违反了关于裸露、色情或情色内容的防护限制。"}]}]}}` + "\n"
+		_, err := api.ReadImage(&panicAfterReader{reader: strings.NewReader(stream)})
+		var genErr *ImageGenerationError
+		if !errors.As(err, &genErr) || !genErr.PolicyViolation {
+			t.Fatalf("expected policy violation on completed refusal message, got %v", err)
+		}
+	})
 }

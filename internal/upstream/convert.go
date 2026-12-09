@@ -123,6 +123,11 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	conversationID, current, messageID := "", "", ""
+	completedFallbackText, completedFallbackID := "", ""
+	commentaryPolicyText, moderationMessage := "", ""
+	nonFinalText := ""
+	nonFinalActive := false
+	moderationBlocked, streamHasImage := false, false
 	eventCounts := map[string]int{}
 	channels := map[string]bool{}
 	upstreamError := ""
@@ -132,7 +137,7 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-		value := strings.TrimPrefix(line, "data: ")
+		value := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if value == "[DONE]" {
 			break
 		}
@@ -149,16 +154,11 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 			}
 		}
 		eventCounts[eventType]++
-		if value := event["error"]; value != nil {
-			upstreamError = fmt.Sprint(value)
-		} else if value := event["error_code"]; value != nil {
-			upstreamError = fmt.Sprint(value)
-		}
-		if id, ok := event["conversation_id"].(string); ok {
+		if id, ok := event["conversation_id"].(string); ok && id != "" {
 			conversationID = id
 		}
 		if nested, ok := event["v"].(map[string]any); ok {
-			if id, ok := nested["conversation_id"].(string); ok {
+			if id, ok := nested["conversation_id"].(string); ok && id != "" {
 				conversationID = id
 			}
 		}
@@ -170,6 +170,46 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 				}
 			}
 		}
+		if streamErr := sseEventError(event, eventType); streamErr != nil {
+			return conversationID, messageID, streamErr
+		}
+		if blocked, msg := sseModerationBlocked(event, eventType); blocked {
+			moderationBlocked = true
+			if msg != "" {
+				moderationMessage = msg
+			}
+		}
+		if rawMessage := eventMessage(event); rawMessage != nil {
+			role := messageRole(rawMessage)
+			if role == "user" || eventType == "input_message" {
+				completedFallbackText, completedFallbackID = "", ""
+				nonFinalActive, nonFinalText = false, ""
+			} else if role == "assistant" || role == "tool" {
+				if messageHasGeneratedImage(rawMessage) {
+					streamHasImage = true
+				}
+				if msgErr := structuredMessageError(rawMessage); msgErr != nil {
+					return conversationID, messageID, msgErr
+				}
+				if !requireText && assistantMessage(event) == nil {
+					nonFinalActive = true
+					nonFinalText = messageText(rawMessage)
+					if notice := strings.TrimSpace(nonFinalText); IsContentPolicyMessage(notice) {
+						commentaryPolicyText = notice
+					}
+				} else {
+					nonFinalActive = false
+				}
+			}
+		} else if eventType == "input_message" {
+			completedFallbackText, completedFallbackID = "", ""
+			nonFinalActive, nonFinalText = false, ""
+		} else if !requireText && nonFinalActive {
+			nonFinalText = applyConversationTextPatch(event, nonFinalText)
+			if notice := strings.TrimSpace(nonFinalText); IsContentPolicyMessage(notice) {
+				commentaryPolicyText = notice
+			}
+		}
 		text := current
 		message := assistantMessage(event)
 		if message != nil {
@@ -177,12 +217,17 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 			id, _ := message["id"].(string)
 			status, _ := message["status"].(string)
 			if !started && (message["end_turn"] == true || strings.HasPrefix(status, "finished")) {
+				if candidate := messageText(message); candidate != "" {
+					completedFallbackText = candidate
+					completedFallbackID = id
+				}
 				continue
 			}
 			if messageID != "" && id != "" && id != messageID {
 				continue
 			}
 			started = true
+			completedFallbackText, completedFallbackID = "", ""
 			if messageID == "" {
 				messageID = id
 			}
@@ -210,6 +255,26 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 	}
 	if err := scanner.Err(); err != nil {
 		return conversationID, messageID, err
+	}
+	if !started && current == "" && completedFallbackText != "" {
+		current = completedFallbackText
+		if messageID == "" {
+			messageID = completedFallbackID
+		}
+		if delta != nil {
+			if err := delta(current); err != nil {
+				return conversationID, messageID, err
+			}
+		}
+	}
+	if moderationBlocked {
+		reason := firstNonEmpty(current, commentaryPolicyText, moderationMessage, "Image generation was rejected by upstream content policy")
+		return conversationID, messageID, newUpstreamImageError(reason, true)
+	}
+	if !requireText && !streamHasImage && current == "" && commentaryPolicyText != "" && delta != nil {
+		if err := delta(commentaryPolicyText); err != nil {
+			return conversationID, messageID, err
+		}
 	}
 	if current == "" && requireText {
 		return conversationID, messageID, fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))
@@ -296,4 +361,172 @@ func applyConversationTextPatch(event map[string]any, current string) string {
 		}
 	}
 	return current
+}
+
+func isPolicyCode(value string) bool {
+	lower := strings.ToLower(strings.TrimSpace(value))
+	if lower == "" || lower == "<nil>" {
+		return false
+	}
+	for _, token := range []string{"content_policy", "safety_policy", "policy_violation", "moderation", "content_filter", "safety_system", "guardrail"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractErrorValue(raw any) (string, bool) {
+	switch value := raw.(type) {
+	case nil, bool:
+		return "", false
+	case []any:
+		if len(value) == 0 {
+			return "", false
+		}
+		text := strings.TrimSpace(fmt.Sprint(value))
+		return text, isPolicyCode(text) || IsContentPolicyMessage(text)
+	case string:
+		text := strings.TrimSpace(value)
+		return text, isPolicyCode(text) || IsContentPolicyMessage(text)
+	case map[string]any:
+		if len(value) == 0 {
+			return "", false
+		}
+		code := fmt.Sprint(value["code"]) + " " + fmt.Sprint(value["type"])
+		text := strings.TrimSpace(messageString(value))
+		return text, isPolicyCode(code) || IsContentPolicyMessage(text)
+	default:
+		text := strings.TrimSpace(fmt.Sprint(value))
+		return text, isPolicyCode(text) || IsContentPolicyMessage(text)
+	}
+}
+
+func sseEventError(event map[string]any, eventType string) *ImageGenerationError {
+	errText, errPolicy := extractErrorValue(event["error"])
+	codeText, codePolicy := extractErrorValue(event["error_code"])
+	isErrorType := eventType == "error" || eventType == "system_error"
+	if errText == "" && codeText == "" && !isErrorType {
+		return nil
+	}
+	msgText := ""
+	if text, ok := event["message"].(string); ok {
+		msgText = strings.TrimSpace(text)
+	} else if text, ok := event["detail"].(string); ok {
+		msgText = strings.TrimSpace(text)
+	}
+	reason := firstNonEmpty(errText, msgText, codeText)
+	if reason == "" {
+		reason = "Upstream stream error"
+	}
+	return newUpstreamImageError(reason, errPolicy || codePolicy || isPolicyCode(msgText))
+}
+
+func sseModerationBlocked(event map[string]any, eventType string) (bool, string) {
+	if mod, ok := event["moderation_response"].(map[string]any); ok && mod["blocked"] == true {
+		text, _ := mod["message"].(string)
+		return true, strings.TrimSpace(text)
+	}
+	if eventType == "moderation" && event["blocked"] == true {
+		text, _ := event["message"].(string)
+		return true, strings.TrimSpace(text)
+	}
+	return false, ""
+}
+
+func eventMessage(event map[string]any) map[string]any {
+	if msg, ok := event["message"].(map[string]any); ok {
+		return msg
+	}
+	if msg, ok := event["input_message"].(map[string]any); ok {
+		return msg
+	}
+	if nested, ok := event["v"].(map[string]any); ok {
+		if msg, ok := nested["message"].(map[string]any); ok {
+			return msg
+		}
+	}
+	return nil
+}
+
+func messageRole(message map[string]any) string {
+	author, _ := message["author"].(map[string]any)
+	role, _ := author["role"].(string)
+	return strings.ToLower(strings.TrimSpace(role))
+}
+
+func isImageToolMessage(message map[string]any) bool {
+	author, _ := message["author"].(map[string]any)
+	metadata, _ := message["metadata"].(map[string]any)
+	name, _ := author["name"].(string)
+	return author["role"] == "tool" || metadata["image_gen_async"] == true || strings.HasPrefix(name, "t2uay3k") || name == "image_gen"
+}
+
+func messageGeneratedImageIDs(message map[string]any) []string {
+	if !isImageToolMessage(message) {
+		return nil
+	}
+	content, _ := message["content"].(map[string]any)
+	parts, _ := content["parts"].([]any)
+	result := []string{}
+	for _, rawPart := range parts {
+		part, _ := rawPart.(map[string]any)
+		partMetadata, _ := part["metadata"].(map[string]any)
+		if part["content_type"] != "image_asset_pointer" {
+			continue
+		}
+		if partMetadata["generation"] == nil || partMetadata["generation"] == false {
+			continue
+		}
+		pointer, _ := part["asset_pointer"].(string)
+		fileID := strings.TrimPrefix(strings.TrimPrefix(pointer, "sediment://"), "file-service://")
+		if fileID != "" {
+			result = append(result, fileID)
+		}
+	}
+	return result
+}
+
+func messageHasGeneratedImage(message map[string]any) bool {
+	return len(messageGeneratedImageIDs(message)) > 0
+}
+
+func structuredMessageError(message map[string]any) *ImageGenerationError {
+	status, _ := message["status"].(string)
+	status = strings.ToLower(strings.TrimSpace(status))
+	metadata, _ := message["metadata"].(map[string]any)
+	content, _ := message["content"].(map[string]any)
+	contentType, _ := content["content_type"].(string)
+	contentType = strings.ToLower(strings.TrimSpace(contentType))
+
+	isErr := metadata["is_error"] == true
+	metaErrText, metaPolicy := extractErrorValue(metadata["error"])
+	codeErrText, codePolicy := extractErrorValue(metadata["error_code"])
+	msgErrText, msgPolicy := extractErrorValue(message["error"])
+	statusErr := status == "error" || status == "failed" || status == "cancelled"
+	contentErr := contentType == "system_error" || contentType == "error"
+	if !isErr && metaErrText == "" && codeErrText == "" && msgErrText == "" && !statusErr && !contentErr {
+		return nil
+	}
+	text := strings.TrimSpace(messageText(message))
+	if text != "" && isToolCallParamsJSON(text) && !statusErr && !contentErr {
+		return nil
+	}
+	policy := metaPolicy || codePolicy || msgPolicy
+	if finishDetails, ok := metadata["finish_details"].(map[string]any); ok {
+		if isPolicyCode(fmt.Sprint(finishDetails["type"])) || isPolicyCode(fmt.Sprint(finishDetails["reason"])) {
+			policy = true
+		}
+	}
+	reason := firstNonEmpty(text, metaErrText, msgErrText, codeErrText, "Upstream message returned error")
+	return newUpstreamImageError(reason, policy)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }

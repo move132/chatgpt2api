@@ -44,3 +44,35 @@ func TestWriteImageErrorPrepareRejected(t *testing.T) {
 		t.Fatalf("message should explain the reference image limit: %q", body.Error.Message)
 	}
 }
+
+func TestWriteImageErrorContentPolicyViolationPreservesGuardrailMessage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	refusal := "非常抱歉，生成的图片可能违反了关于裸露、色情或情色内容的防护限制。如果你认为此判断有误，请重试或修改提示语。"
+	writeImageError(context, &service.ImageError{
+		Err:    errors.New(refusal),
+		Status: http.StatusBadRequest,
+		Type:   "invalid_request_error",
+		Code:   "content_policy_violation",
+	})
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", recorder.Code)
+	}
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Error.Code != "content_policy_violation" || body.Error.Type != "invalid_request_error" {
+		t.Fatalf("code=%q type=%q", body.Error.Code, body.Error.Type)
+	}
+	if body.Error.Message != refusal {
+		t.Fatalf("message = %q, want %q", body.Error.Message, refusal)
+	}
+}

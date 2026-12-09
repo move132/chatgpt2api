@@ -85,6 +85,7 @@ type ImageError struct {
 }
 
 func (e *ImageError) Error() string { return e.Err.Error() }
+func (e *ImageError) Unwrap() error { return e.Err }
 
 func NewAIService(accounts *AccountService, catalog *CatalogService, images *ImageService, logs *LogService, proxy *ProxyService, config *config.Config) *AIService {
 	return &AIService{accounts: accounts, catalog: catalog, images: images, logs: logs, proxy: proxy, config: config, cache: map[string]cachedProtocol{}}
@@ -313,22 +314,32 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			policyText.WriteString(value)
 			return nil
 		})
-		if err == nil && policyText.Len() > 0 {
-			// 生成图片后助手也会附带说明文字，只有会话里没有图片时才视为拒绝
-			var ids []string
-			if ids, err = client.ImageIDs(ctx, conversationID); err == nil && len(ids) == 0 {
-				err = &ImageError{Err: errors.New(policyText.String()), Status: 400, Type: "invalid_request_error", Code: "content_policy_violation"}
-			}
+		if conversationID != "" {
+			callLog.Update(map[string]any{"conversation_id": conversationID})
 		}
 		if err == nil {
-			callLog.Update(map[string]any{"conversation_id": conversationID})
-			callLog.Add("上游对话已结束", map[string]any{"conversation_id": conversationID, "position": index})
-			callLog.Add("开始轮询上游图片", map[string]any{"conversation_id": conversationID, "position": index})
-			var ids []string
-			ids, err = client.PollImages(ctx, conversationID)
-			if err == nil {
-				callLog.Add("获取到上游图片", map[string]any{"conversation_id": conversationID, "image_ids": ids, "position": index})
-				data, err = client.Download(ctx, conversationID, ids[0])
+			streamText := strings.TrimSpace(policyText.String())
+			if strings.TrimSpace(conversationID) == "" {
+				err = &chatgpt.ImageGenerationError{Message: defaultString(streamText, "ChatGPT 未返回有效会话 ID"), PolicyViolation: chatgpt.IsContentPolicyMessage(streamText)}
+			} else {
+				callLog.Add("上游对话已结束", map[string]any{"conversation_id": conversationID, "position": index})
+				var ids []string
+				var pending bool
+				ids, pending, err = client.InspectImageConversation(ctx, conversationID)
+				if err == nil && len(ids) == 0 {
+					if chatgpt.IsContentPolicyMessage(streamText) {
+						err = &chatgpt.ImageGenerationError{Message: streamText, PolicyViolation: true}
+					} else if !pending {
+						err = &chatgpt.ImageGenerationError{Message: defaultString(streamText, "ChatGPT 未生成图片"), PolicyViolation: chatgpt.IsContentPolicyMessage(streamText)}
+					} else {
+						callLog.Add("开始轮询上游图片", map[string]any{"conversation_id": conversationID, "position": index})
+						ids, err = client.PollImages(ctx, conversationID)
+					}
+				}
+				if err == nil && len(ids) > 0 {
+					callLog.Add("获取到上游图片", map[string]any{"conversation_id": conversationID, "image_ids": ids, "position": index})
+					data, err = client.Download(ctx, conversationID, ids[0])
+				}
 			}
 		}
 	}
@@ -502,6 +513,8 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		return nil, err
 	}
 	request.Images = applyMasks(request.Images, request.Masks)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	results := make([]ImageResult, request.Count)
 	errs := make(chan error, request.Count)
 	var wait sync.WaitGroup
@@ -510,13 +523,14 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		go func(index int) {
 			defer wait.Done()
 			for attempt := 0; ; attempt++ {
-				result, retryable, err := s.generateImage(ctx, request, callLog, index)
+				result, retryable, err := s.generateImage(runCtx, request, callLog, index)
 				if err == nil {
 					results[index] = result
 					return
 				}
-				if !retryable || attempt >= s.config.Image.AccountRetries || ctx.Err() != nil {
+				if !retryable || attempt >= s.config.Image.AccountRetries || runCtx.Err() != nil {
 					errs <- err
+					cancel()
 					return
 				}
 				if callLog != nil {
@@ -527,7 +541,17 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	}
 	wait.Wait()
 	close(errs)
-	if err := <-errs; err != nil {
+	var finalErr error
+	for err := range errs {
+		if finalErr == nil {
+			finalErr = err
+			continue
+		}
+		if ctx.Err() == nil && isCanceledError(finalErr) && !isCanceledError(err) {
+			finalErr = err
+		}
+	}
+	if err := finalErr; err != nil {
 		detail := map[string]any{"error": err.Error()}
 		var imageErr *ImageError
 		if errors.As(err, &imageErr) {
@@ -560,24 +584,36 @@ func newImageError(err error) *ImageError {
 	if errors.As(err, &imageErr) {
 		return imageErr
 	}
+	var genErr *chatgpt.ImageGenerationError
+	if errors.As(err, &genErr) {
+		if genErr.PolicyViolation || chatgpt.IsContentPolicyMessage(genErr.Error()) {
+			return &ImageError{Err: genErr, Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "content_policy_violation"}
+		}
+		return &ImageError{Err: genErr, Status: http.StatusBadGateway, Type: "server_error", Code: "upstream_error"}
+	}
 	// 上游 prepare 接口对会话准备参数返回 400/422 时与账号无关，换号重试没有意义。
 	var upstreamErr *chatgpt.UpstreamHTTPError
 	if errors.As(err, &upstreamErr) && upstreamErr.Context == "/backend-api/f/conversation/prepare" && (upstreamErr.StatusCode == http.StatusBadRequest || upstreamErr.StatusCode == http.StatusUnprocessableEntity) {
 		return &ImageError{Err: err, Status: http.StatusUnprocessableEntity, Type: "invalid_request_error", Code: "upstream_prepare_rejected"}
 	}
-	message := strings.ToLower(err.Error())
+	raw := err.Error()
+	message := strings.ToLower(raw)
 	if strings.Contains(message, "图片额度") || strings.Contains(message, "no available") && strings.Contains(message, "image quota") {
-		return &ImageError{Err: errors.New("no available image quota"), Status: 429, Type: "insufficient_quota", Code: "insufficient_quota"}
+		return &ImageError{Err: errors.New("no available image quota"), Status: http.StatusTooManyRequests, Type: "insufficient_quota", Code: "insufficient_quota"}
 	}
-	if strings.Contains(message, "content policy") || strings.Contains(message, "content_policy") || strings.Contains(message, "safety policy") {
-		return &ImageError{Err: err, Status: 400, Type: "invalid_request_error", Code: "content_policy_violation"}
+	if chatgpt.IsContentPolicyMessage(raw) {
+		return &ImageError{Err: err, Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "content_policy_violation"}
 	}
-	return &ImageError{Err: err, Status: 502, Type: "server_error", Code: "upstream_error"}
+	return &ImageError{Err: err, Status: http.StatusBadGateway, Type: "server_error", Code: "upstream_error"}
 }
 
-// imageRetryable 判断换账号重试是否有意义：内容违规和上游准备参数被拒绝都与账号无关。
+// imageRetryable 判断换账号重试是否有意义：内容违规、准备参数被拒和无可用额度都与单账号重试无关。
 func imageRetryable(err *ImageError) bool {
-	return err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected"
+	return err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected" && err.Code != "insufficient_quota"
+}
+
+func isCanceledError(err error) bool {
+	return err != nil && (errors.Is(err, context.Canceled) || strings.Contains(strings.ToLower(err.Error()), "context canceled"))
 }
 
 func imageValue(values []string, index int, fallback string) string {

@@ -91,47 +91,173 @@ func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model strin
 func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
+	var textOutput strings.Builder
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if raw == "" || raw == "[DONE]" {
+		if raw == "" {
 			continue
+		}
+		if raw == "[DONE]" {
+			break
 		}
 		var event map[string]any
 		if json.Unmarshal([]byte(raw), &event) != nil {
 			continue
 		}
-		if message, ok := event["error"].(map[string]any); ok {
-			return nil, errors.New("Codex 图片生成失败: " + messageString(message))
+		if errText, policy := extractErrorValue(event["error"]); errText != "" {
+			return nil, newCodexImageError(errText, policy)
 		}
 		eventType, _ := event["type"].(string)
 		if strings.Contains(eventType, "error") {
-			return nil, errors.New("Codex 图片生成失败: " + messageString(event))
+			return nil, newCodexImageError(messageString(event), isPolicyCode(eventType))
 		}
 		switch eventType {
+		case "response.output_text.delta":
+			if delta, ok := event["delta"].(string); ok {
+				textOutput.WriteString(delta)
+			}
+		case "response.image_generation_call.failed":
+			item, _ := event["item"].(map[string]any)
+			if err := codexItemError(item, event); err != nil {
+				return nil, err
+			}
+			return nil, newCodexImageError(messageString(event), false)
 		case "response.output_item.done":
 			item, _ := event["item"].(map[string]any)
 			if data, ok := decodeCodexImageItem(item); ok {
 				return data, nil
 			}
-		case "response.completed":
+			if err := codexItemError(item, nil); err != nil {
+				return nil, err
+			}
+			if text := codexMessageItemText(item); text != "" && textOutput.Len() == 0 {
+				textOutput.WriteString(text)
+			}
+		case "response.failed", "response.cancelled":
+			response, _ := event["response"].(map[string]any)
+			if err := codexResponseFailure(response, textOutput.String(), eventType); err != nil {
+				return nil, err
+			}
+		case "response.incomplete":
 			response, _ := event["response"].(map[string]any)
 			output, _ := response["output"].([]any)
-			for _, raw := range output {
-				item, _ := raw.(map[string]any)
+			for _, rawItem := range output {
+				item, _ := rawItem.(map[string]any)
 				if data, ok := decodeCodexImageItem(item); ok {
 					return data, nil
 				}
 			}
+			if err := codexResponseFailure(response, textOutput.String(), eventType); err != nil {
+				return nil, err
+			}
+		case "response.completed":
+			response, _ := event["response"].(map[string]any)
+			output, _ := response["output"].([]any)
+			var refusalText string
+			for _, rawItem := range output {
+				item, _ := rawItem.(map[string]any)
+				if data, ok := decodeCodexImageItem(item); ok {
+					return data, nil
+				}
+				if err := codexItemError(item, nil); err != nil {
+					return nil, err
+				}
+				if text := codexMessageItemText(item); text != "" {
+					refusalText = text
+				}
+			}
+			return nil, codexResponseFailure(response, firstNonEmpty(refusalText, textOutput.String()), eventType)
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
+	if text := strings.TrimSpace(textOutput.String()); text != "" {
+		return nil, newCodexImageError(text, false)
+	}
 	return nil, errors.New("No image result found in response")
+}
+
+func newCodexImageError(reason string, policy bool) *ImageGenerationError {
+	reason = strings.TrimSpace(reason)
+	if !policy && IsContentPolicyMessage(reason) {
+		policy = true
+	}
+	if reason == "" {
+		reason = "Codex 图片生成失败"
+	} else if !strings.HasPrefix(reason, "Codex 图片生成失败") && !policy {
+		reason = "Codex 图片生成失败: " + reason
+	}
+	return &ImageGenerationError{Message: reason, PolicyViolation: policy}
+}
+
+func codexItemError(item map[string]any, fallback map[string]any) *ImageGenerationError {
+	if item != nil {
+		if errText, policy := extractErrorValue(item["error"]); errText != "" {
+			return newCodexImageError(errText, policy)
+		}
+		kind, _ := item["type"].(string)
+		status, _ := item["status"].(string)
+		status = strings.ToLower(strings.TrimSpace(status))
+		if (kind == "image_generation_call" || kind == "image_generation") && (status == "failed" || status == "cancelled" || status == "incomplete") {
+			reason := firstNonEmpty(messageString(item), "image generation call "+status)
+			return newCodexImageError(reason, isPolicyCode(reason))
+		}
+	}
+	if fallback != nil {
+		if errText, policy := extractErrorValue(fallback["error"]); errText != "" {
+			return newCodexImageError(errText, policy)
+		}
+	}
+	return nil
+}
+
+func codexMessageItemText(item map[string]any) string {
+	if item == nil {
+		return ""
+	}
+	kind, _ := item["type"].(string)
+	if kind != "message" {
+		return ""
+	}
+	contents, _ := item["content"].([]any)
+	var out strings.Builder
+	for _, raw := range contents {
+		part, _ := raw.(map[string]any)
+		if text, ok := part["text"].(string); ok && text != "" {
+			out.WriteString(text)
+		} else if refusal, ok := part["refusal"].(string); ok && refusal != "" {
+			out.WriteString(refusal)
+		}
+	}
+	return strings.TrimSpace(out.String())
+}
+
+func codexResponseFailure(response map[string]any, fallbackText string, eventType string) *ImageGenerationError {
+	if response != nil {
+		if errText, policy := extractErrorValue(response["error"]); errText != "" {
+			return newCodexImageError(errText, policy)
+		}
+		if details, ok := response["incomplete_details"].(map[string]any); ok {
+			reason, _ := details["reason"].(string)
+			reason = strings.TrimSpace(reason)
+			if reason != "" {
+				policy := isPolicyCode(reason) || IsContentPolicyMessage(fallbackText)
+				return newCodexImageError(firstNonEmpty(fallbackText, "response incomplete ("+reason+")"), policy)
+			}
+		}
+	}
+	if strings.TrimSpace(fallbackText) != "" {
+		return newCodexImageError(fallbackText, false)
+	}
+	if eventType == "response.completed" {
+		return newCodexImageError("No image result found in response", false)
+	}
+	return newCodexImageError("upstream "+eventType, false)
 }
 
 func decodeCodexImageItem(item map[string]any) ([]byte, bool) {

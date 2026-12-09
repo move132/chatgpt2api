@@ -271,7 +271,7 @@ func conversationAttachments(messages []map[string]any) ([]string, []string) {
 // 若该接口不可用再回退到 bundle 里的单数接口（返回 mapping 节点树）。
 func (u *OpenAIBackendAPI) Conversation(ctx context.Context, id string) (map[string]any, error) {
 	response, err := u.requestRetry(ctx, http.MethodGet, "/backend-api/conversations/"+id+"?num_turns=10&include_has_versions=true", nil, nil)
-	if err != nil {
+	if err != nil && ctx.Err() == nil {
 		response, err = u.requestRetry(ctx, http.MethodGet, "/backend-api/conversation/"+id+"?include_model_switcher_metadata=false", nil, nil)
 	}
 	if err != nil {
@@ -293,30 +293,75 @@ func (u *OpenAIBackendAPI) DeleteConversation(ctx context.Context, id string) er
 }
 
 func (u *OpenAIBackendAPI) PollImages(ctx context.Context, conversationID string) ([]string, error) {
-	time.Sleep(time.Duration(u.options.ImagePollInitialWait * float64(time.Second)))
-	return u.PollImagesFor(ctx, conversationID, time.Duration(u.options.ImagePollTimeoutSeconds)*time.Second)
+	if strings.TrimSpace(conversationID) == "" {
+		return nil, newUpstreamImageError("ChatGPT 未返回有效会话 ID", false)
+	}
+	initialWait := time.Duration(u.options.ImagePollInitialWait * float64(time.Second))
+	if err := sleepWithContext(ctx, initialWait); err != nil {
+		return nil, err
+	}
+	return u.PollImagesFor(ctx, conversationID, time.Duration(u.options.ImagePollTimeoutSeconds*float64(time.Second)))
 }
+
 func (u *OpenAIBackendAPI) PollImagesFor(ctx context.Context, conversationID string, timeout time.Duration) ([]string, error) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		ids, err := u.ImageIDs(ctx, conversationID)
+	if strings.TrimSpace(conversationID) == "" {
+		return nil, newUpstreamImageError("ChatGPT 未返回有效会话 ID", false)
+	}
+	if timeout <= 0 {
+		ids, _, err := u.InspectImageConversation(ctx, conversationID)
 		if err != nil {
 			return nil, err
 		}
 		if len(ids) > 0 {
 			return ids, nil
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(time.Duration(u.options.ImagePollIntervalSeconds * float64(time.Second))):
+		return nil, errors.New("ChatGPT 生图超时")
+	}
+	deadline := time.Now().Add(timeout)
+	interval := time.Duration(u.options.ImagePollIntervalSeconds * float64(time.Second))
+	for {
+		ids, pending, err := u.InspectImageConversation(ctx, conversationID)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) > 0 {
+			return ids, nil
+		}
+		if !pending {
+			return nil, newUpstreamImageError("ChatGPT 会话已结束但未生成图片", false)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		wait := interval
+		if wait <= 0 || wait > remaining {
+			wait = remaining
+		}
+		if err := sleepWithContext(ctx, wait); err != nil {
+			return nil, err
 		}
 	}
 	return nil, errors.New("ChatGPT 生图超时")
 }
 
+// InspectImageConversation 读取会话一次，返回已生成的图片 ID、是否仍在异步生成中，或明确的上游生图/策略限制错误。
+func (u *OpenAIBackendAPI) InspectImageConversation(ctx context.Context, conversationID string) ([]string, bool, error) {
+	if strings.TrimSpace(conversationID) == "" {
+		return nil, false, newUpstreamImageError("ChatGPT 未返回有效会话 ID", false)
+	}
+	detail, err := u.Conversation(ctx, conversationID)
+	if err != nil {
+		return nil, false, err
+	}
+	return inspectImageConversation(detail)
+}
+
 // ImageIDs 读取会话一次，返回其中已生成的图片 ID。
 func (u *OpenAIBackendAPI) ImageIDs(ctx context.Context, conversationID string) ([]string, error) {
+	if strings.TrimSpace(conversationID) == "" {
+		return nil, newUpstreamImageError("ChatGPT 未返回有效会话 ID", false)
+	}
 	detail, err := u.Conversation(ctx, conversationID)
 	return generatedImageIDs(detail), err
 }
@@ -420,13 +465,35 @@ func (u *OpenAIBackendAPI) GenerateImage(ctx context.Context, prompt string, mod
 	for _, data := range images {
 		content = append(content, map[string]any{"type": "image", "data": data, "mime": "image/png"})
 	}
-	conversationID, err := u.StartConversation(ctx, []map[string]any{{"role": "user", "content": content}}, model, "", []string{"picture_v2"}, false, func(string) error { return nil })
-	if err != nil {
-		return nil, "", err
-	}
-	ids, err := u.PollImages(ctx, conversationID)
+	assistantText := strings.Builder{}
+	conversationID, err := u.StartConversation(ctx, []map[string]any{{"role": "user", "content": content}}, model, "", []string{"picture_v2"}, false, func(value string) error {
+		assistantText.WriteString(value)
+		return nil
+	})
 	if err != nil {
 		return nil, conversationID, err
+	}
+	if strings.TrimSpace(conversationID) == "" {
+		return nil, "", newUpstreamImageError(firstNonEmpty(assistantText.String(), "ChatGPT 未返回有效会话 ID"), false)
+	}
+	if IsContentPolicyMessage(assistantText.String()) {
+		ids, err := u.ImageIDs(ctx, conversationID)
+		if err == nil && len(ids) == 0 {
+			return nil, conversationID, newUpstreamImageError(assistantText.String(), true)
+		}
+	}
+	ids, pending, err := u.InspectImageConversation(ctx, conversationID)
+	if err != nil {
+		return nil, conversationID, err
+	}
+	if len(ids) == 0 {
+		if !pending {
+			return nil, conversationID, newUpstreamImageError(firstNonEmpty(assistantText.String(), "ChatGPT 未生成图片"), false)
+		}
+		ids, err = u.PollImages(ctx, conversationID)
+		if err != nil {
+			return nil, conversationID, err
+		}
 	}
 	data, err := u.Download(ctx, conversationID, ids[0])
 	return data, conversationID, err
@@ -748,31 +815,150 @@ func generatedImageIDs(detail map[string]any) []string {
 	result := []string{}
 	seen := map[string]bool{}
 	for _, message := range conversationMessages(detail) {
-		author, _ := message["author"].(map[string]any)
-		metadata, _ := message["metadata"].(map[string]any)
-		name, _ := author["name"].(string)
-		if author["role"] != "tool" && metadata["image_gen_async"] != true && !strings.HasPrefix(name, "t2uay3k") && name != "image_gen" {
-			continue
-		}
-		content, _ := message["content"].(map[string]any)
-		parts, _ := content["parts"].([]any)
-		for _, rawPart := range parts {
-			part, _ := rawPart.(map[string]any)
-			partMetadata, _ := part["metadata"].(map[string]any)
-			if part["content_type"] != "image_asset_pointer" {
-				continue
+		for _, fileID := range messageGeneratedImageIDs(message) {
+			if !seen[fileID] {
+				seen[fileID] = true
+				result = append(result, fileID)
 			}
-			if partMetadata["generation"] == nil || partMetadata["generation"] == false {
-				continue
-			}
-			pointer, _ := part["asset_pointer"].(string)
-			fileID := strings.TrimPrefix(strings.TrimPrefix(pointer, "sediment://"), "file-service://")
-			if fileID == "" || seen[fileID] {
-				continue
-			}
-			seen[fileID] = true
-			result = append(result, fileID)
 		}
 	}
 	return result
+}
+
+func sleepWithContext(ctx context.Context, duration time.Duration) error {
+	if duration <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func conversationModerationBlocked(detail map[string]any) (bool, string) {
+	results, _ := detail["moderation_results"].([]any)
+	for _, raw := range results {
+		item, _ := raw.(map[string]any)
+		if item["blocked"] == true {
+			msg, _ := item["message"].(string)
+			return true, strings.TrimSpace(msg)
+		}
+	}
+	return false, ""
+}
+
+// inspectImageConversation 判定会话详情当前的生图状态：
+// 1. 已产出生成图 ID -> 直接返回 ids；
+// 2. 出现结构化错误、moderation 拦截或中英文内容防护限制 -> 立即返回 *ImageGenerationError；
+// 3. 仍在流式处理或存在异步生图挂起 -> 返回 pending=true 继续轮询；
+// 4. 本轮已彻底结束且无任何异步挂起与图片 -> 返回 *ImageGenerationError 立即中断轮询。
+func inspectImageConversation(detail map[string]any) ([]string, bool, error) {
+	ids := generatedImageIDs(detail)
+	if len(ids) > 0 {
+		return ids, false, nil
+	}
+	modBlocked, modMsg := conversationModerationBlocked(detail)
+	messages := conversationMessages(detail)
+	lastUserIndex := -1
+	for i, msg := range messages {
+		if messageRole(msg) == "user" {
+			lastUserIndex = i
+		}
+	}
+	turnMessages := messages
+	if lastUserIndex >= 0 {
+		turnMessages = messages[lastUserIndex+1:]
+	}
+	replies := make([]map[string]any, 0, len(turnMessages))
+	for _, msg := range turnMessages {
+		role := messageRole(msg)
+		if role == "assistant" || role == "tool" {
+			replies = append(replies, msg)
+		}
+	}
+	if len(replies) == 0 {
+		if modBlocked {
+			return nil, false, newUpstreamImageError(firstNonEmpty(modMsg, "Image generation was rejected by upstream content policy"), true)
+		}
+		return nil, true, nil
+	}
+
+	hasInProgress := false
+	pendingAsync := false
+	waitingTool := false
+	lastFinalText := ""
+	lastToolText := ""
+	hasFinishedFinal := false
+	hasFinishedSyncTool := false
+
+	for _, msg := range replies {
+		if msgErr := structuredMessageError(msg); msgErr != nil {
+			return nil, false, msgErr
+		}
+		role := messageRole(msg)
+		text := strings.TrimSpace(messageText(msg))
+		if IsContentPolicyMessage(text) {
+			return nil, false, newUpstreamImageError(text, true)
+		}
+		status, _ := msg["status"].(string)
+		status = strings.ToLower(strings.TrimSpace(status))
+		if status == "in_progress" {
+			hasInProgress = true
+		}
+		metadata, _ := msg["metadata"].(map[string]any)
+		asyncFlag := metadata["image_gen_async"] == true || metadata["async_task_type"] == "image_gen"
+		if asyncFlag {
+			pendingAsync = true
+		}
+		recipient, _ := msg["recipient"].(string)
+		channel, _ := msg["channel"].(string)
+		author, _ := msg["author"].(map[string]any)
+		authorName, _ := author["name"].(string)
+
+		if role == "assistant" {
+			if recipient == "image_gen" || strings.HasPrefix(recipient, "t2uay3k") || strings.Contains(recipient, "image_gen") {
+				waitingTool = true
+			} else if channel == "commentary" && status != "finished_successfully" && msg["end_turn"] != true {
+				waitingTool = true
+			}
+			if (channel == "" || channel == "final") && metadata["is_visually_hidden_from_conversation"] != true && (recipient == "" || recipient == "all") {
+				if text != "" && isToolCallParamsJSON(text) {
+					pendingAsync = true
+				} else if text != "" {
+					lastFinalText = text
+				}
+				if msg["end_turn"] == true || strings.HasPrefix(status, "finished") {
+					hasFinishedFinal = true
+				}
+			}
+		} else if role == "tool" {
+			waitingTool = false
+			isImgTool := authorName == "image_gen" || strings.HasPrefix(authorName, "t2uay3k")
+			if isImgTool && !asyncFlag && status != "in_progress" {
+				if text != "" && !isToolCallParamsJSON(text) {
+					pendingAsync = false
+					lastToolText = text
+					hasFinishedSyncTool = true
+				}
+			}
+		}
+	}
+
+	if modBlocked {
+		return nil, false, newUpstreamImageError(firstNonEmpty(lastFinalText, lastToolText, modMsg, "Image generation was rejected by upstream content policy"), true)
+	}
+	if hasInProgress || pendingAsync || waitingTool {
+		return nil, true, nil
+	}
+	if hasFinishedSyncTool {
+		return nil, false, newUpstreamImageError(firstNonEmpty(lastFinalText, lastToolText, "ChatGPT 图片工具未返回图片"), false)
+	}
+	if hasFinishedFinal {
+		return nil, false, newUpstreamImageError(firstNonEmpty(lastFinalText, "ChatGPT 未生成图片"), false)
+	}
+	return nil, true, nil
 }
