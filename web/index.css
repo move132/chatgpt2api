@@ -3,7 +3,7 @@
  * 第一层是原始色板（palette），第二层是语义 Token（surface / text / border / status），
  * 第三层把语义 Token 映射到 daisyUI 主题变量，让组件库与自定义样式共用同一套数值。
  */
-:root {
+:root, :root[data-theme="light"] {
   color-scheme: light;
 
   /* 原始色板：中性色取 zinc 色相，状态色只保留每类一个主色和一个浅底色 */
@@ -14,25 +14,38 @@
   --palette-gray-300: #d9d9de;
   --palette-gray-400: #a1a1aa;
   --palette-gray-500: #71717a;
+  --palette-gray-600: #52525b;
   --palette-gray-700: #3f3f46;
+  --palette-gray-800: #27272a;
+  --palette-gray-850: #222226;
   --palette-gray-900: #18181b;
+  --palette-gray-950: #0c0c0e;
   --palette-green-50: #ecfdf3;
   --palette-green-500: #16a34a;
+  --palette-green-400: #22c55e;
+  --palette-green-350: #4ade80;
   --palette-green-300: #86d9a6;
   --palette-amber-50: #fff8eb;
   --palette-amber-500: #d97706;
+  --palette-amber-400: #f59e0b;
   --palette-red-50: #fef2f2;
   --palette-red-500: #dc2626;
+  --palette-red-400: #f87171;
   --palette-blue-50: #eff5ff;
   --palette-blue-500: #2563eb;
+  --palette-blue-400: #3b82f6;
   --palette-violet-500: #8b7cf6;
+  --palette-violet-400: #a78bfa;
 
   /* 语义色：页面只使用这一层 */
   --color-surface: var(--palette-white);
   --color-surface-muted: var(--palette-gray-50);
   --color-surface-chip: #f4f4f4;
   --color-surface-hover: var(--palette-gray-100);
+  --color-surface-raised: var(--palette-white);
   --color-surface-inverse: var(--palette-gray-900);
+  --color-code-bg: var(--palette-gray-900);
+  --color-code-text: var(--palette-gray-100);
   --color-border: var(--palette-gray-200);
   --color-border-strong: var(--palette-gray-300);
   --color-text: var(--palette-gray-900);
@@ -50,6 +63,10 @@
   --color-info-soft: var(--palette-blue-50);
   --color-overlay: rgb(24 24 27 / 40%);
   --color-scrim: rgb(9 9 11 / 88%);
+  --color-selection: var(--palette-gray-200);
+  --color-shimmer: rgb(255 255 255 / 65%);
+  --color-media-overlay: rgb(0 0 0 / 55%);
+  --color-media-text: var(--palette-white);
 
   /* 图表序列色：成功、失败、进行中与对比序列固定顺序 */
   --chart-1: var(--palette-green-300);
@@ -107,6 +124,7 @@
   /* 阴影：只给浮层使用，平面卡片不加阴影 */
   --shadow-popover: 0 12px 32px -12px rgb(24 24 27 / 24%), 0 0 0 1px var(--color-border);
   --shadow-dialog: 0 24px 64px -24px rgb(24 24 27 / 32%);
+  --shadow-tab: 0 1px 2px rgb(0 0 0 / 6%);
 
   --motion-fast: 120ms;
   --motion-base: 200ms;
@@ -141,6 +159,66 @@
   --border: 1px;
   --depth: 0;
   --noise: 0;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-surface: var(--palette-gray-950);
+  --color-surface-muted: var(--palette-gray-900);
+  --color-surface-chip: var(--palette-gray-850);
+  --color-surface-hover: var(--palette-gray-800);
+  --color-surface-raised: var(--palette-gray-800);
+  --color-surface-inverse: var(--palette-gray-100);
+  --color-code-bg: var(--palette-gray-900);
+  --color-code-text: var(--palette-gray-100);
+  --color-border: var(--palette-gray-800);
+  --color-border-strong: var(--palette-gray-700);
+  --color-text: var(--palette-gray-100);
+  --color-text-secondary: var(--palette-gray-300);
+  --color-text-muted: var(--palette-gray-400);
+  --color-text-subtle: var(--palette-gray-500);
+  --color-text-inverse: var(--palette-gray-900);
+  --color-success: var(--palette-green-400);
+  --color-success-soft: rgb(34 197 94 / 16%);
+  --color-warning: var(--palette-amber-400);
+  --color-warning-soft: rgb(245 158 11 / 16%);
+  --color-danger: var(--palette-red-400);
+  --color-danger-soft: rgb(248 113 113 / 16%);
+  --color-info: var(--palette-blue-400);
+  --color-info-soft: rgb(59 130 246 / 16%);
+  --color-overlay: rgb(0 0 0 / 64%);
+  --color-scrim: rgb(0 0 0 / 90%);
+  --color-selection: rgb(255 255 255 / 18%);
+  --color-shimmer: rgb(255 255 255 / 10%);
+
+  --chart-1: var(--palette-green-350);
+  --chart-2: var(--palette-red-400);
+  --chart-3: var(--palette-gray-600);
+  --chart-4: var(--palette-violet-400);
+  --chart-grid: var(--palette-gray-800);
+
+  --shadow-popover: 0 12px 32px -12px rgb(0 0 0 / 64%), 0 0 0 1px var(--color-border);
+  --shadow-dialog: 0 24px 64px -24px rgb(0 0 0 / 72%), 0 0 0 1px var(--color-border);
+  --shadow-tab: 0 1px 2px rgb(0 0 0 / 28%);
+
+  --color-base-100: var(--color-surface);
+  --color-base-200: var(--color-surface-muted);
+  --color-base-300: var(--color-border);
+  --color-base-content: var(--color-text);
+  --color-primary: var(--color-surface-inverse);
+  --color-primary-content: var(--color-text-inverse);
+  --color-secondary: var(--palette-violet-400);
+  --color-secondary-content: var(--palette-gray-900);
+  --color-accent: var(--color-success);
+  --color-accent-content: var(--palette-white);
+  --color-neutral: var(--palette-gray-300);
+  --color-neutral-content: var(--palette-gray-900);
+  --color-info-content: var(--palette-white);
+  --color-success-content: var(--palette-white);
+  --color-warning-content: var(--palette-gray-900);
+  --color-error: var(--color-danger);
+  --color-error-content: var(--palette-white);
 }
 
 /* 连续圆角（超椭圆）：浏览器支持时启用，同时放大半径保持与普通圆角相同的视觉尺寸 */
@@ -186,7 +264,7 @@ a {
 }
 
 ::selection {
-  background: var(--palette-gray-200);
+  background: var(--color-selection);
 }
 
 .code ::selection, .code::selection {
@@ -939,8 +1017,8 @@ ui-pager {
   overflow-x: auto;
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-sm);
-  background: var(--color-surface-inverse);
-  color: var(--palette-gray-100);
+  background: var(--color-code-bg);
+  color: var(--color-code-text);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   line-height: 1.7;
@@ -976,6 +1054,10 @@ ui-pager {
 .btn-ghost:hover {
   color: var(--color-text);
   background: var(--color-surface-hover);
+}
+
+:root[data-theme="dark"] .btn:where(:not(.btn-primary, .btn-ghost, .btn-error, .btn-soft)):hover {
+  --btn-bg: var(--color-surface-hover);
 }
 
 
@@ -1032,8 +1114,8 @@ ui-pager {
 }
 
 .tabs-box .tab-active, .tabs-box .tab.tab-active:not(.tab-disabled, [disabled]) {
-  background: var(--color-surface);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 6%);
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-tab);
 }
 
 .tabs-border .tab {
@@ -1175,16 +1257,16 @@ ui-pager {
 .lightbox-next { right: var(--space-4); }
 
 .lightbox .btn {
-  background: rgb(0 0 0 / 50%);
+  background: var(--color-media-overlay);
   border: 0;
-  color: var(--color-text-inverse);
+  color: var(--color-media-text);
 }
 
 .lightbox .chip {
   padding: var(--space-1) var(--space-3);
   border-radius: var(--radius-full);
-  background: rgb(0 0 0 / 50%);
-  color: var(--color-text-inverse);
+  background: var(--color-media-overlay);
+  color: var(--color-media-text);
   font-size: var(--text-xs);
 }
 
@@ -1201,8 +1283,8 @@ ui-pager {
   overflow-x: auto;
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-sm);
-  background: var(--color-surface-inverse);
-  color: var(--palette-gray-100);
+  background: var(--color-code-bg);
+  color: var(--color-code-text);
   font-size: var(--text-xs);
 }
 
@@ -1230,6 +1312,7 @@ ui-pager {
 
 /* ---------- 页面专用 ---------- */
 .login {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1237,6 +1320,12 @@ ui-pager {
   gap: var(--space-8);
   min-height: 100%;
   padding: var(--space-8);
+}
+
+.login-theme {
+  position: absolute;
+  top: var(--space-4);
+  right: var(--space-4);
 }
 
 .login-github {
@@ -1542,10 +1631,9 @@ ui-model {
   bottom: var(--space-2);
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-sm);
-  background: var(--color-surface-inverse);
-  color: var(--color-text-inverse);
+  background: var(--color-media-overlay);
+  color: var(--color-media-text);
   font-size: var(--text-xs);
-  opacity: 0.75;
   pointer-events: none;
 }
 
@@ -1553,7 +1641,7 @@ ui-model {
   content: "";
   position: absolute;
   inset: 0;
-  background: linear-gradient(100deg, transparent 30%, rgb(255 255 255 / 0.65) 50%, transparent 70%);
+  background: linear-gradient(100deg, transparent 30%, var(--color-shimmer) 50%, transparent 70%);
   transform: translateX(-100%);
   animation: chat-task-sweep 1.6s ease-in-out infinite;
   pointer-events: none;
@@ -1903,7 +1991,7 @@ button.nav-item {
 }
 
 .code.copyable:hover {
-  background: var(--color-surface-inverse);
+  background: var(--color-code-bg);
 }
 
 @media (max-width: 1023px) {
@@ -1967,8 +2055,8 @@ button.nav-item {
   bottom: var(--space-2);
   padding: 2px var(--space-2);
   border-radius: var(--radius-sm);
-  background: rgb(0 0 0 / 0.55);
-  color: #fff;
+  background: var(--color-media-overlay);
+  color: var(--color-media-text);
   font-size: 11px;
   pointer-events: none;
 }

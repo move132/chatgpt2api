@@ -4,6 +4,12 @@ import { EventSourceParserStream } from "eventsource-parser/stream";
 
 /* ---------- 请求与登录态 ---------- */
 const SESSION_KEY = "chatgpt2api_session";
+const THEME_KEY = "chatgpt2api_theme";
+
+function applyTheme(dark) {
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue("--color-surface").trim();
+}
 
 const session = {
   get: () => JSON.parse(localStorage.getItem(SESSION_KEY)),
@@ -429,6 +435,7 @@ Alpine.data("overview", () => {
     init() {
       this.poll("calls", 30000);
       this.poll("system", 5000);
+      this.$watch("$store.app.dark", () => chart && this.calls && this.drawChart());
       this.$watch("period", () => {
         chart?.destroy();
         chart = undefined;
@@ -441,6 +448,7 @@ Alpine.data("overview", () => {
     destroy() {
       Object.values(timers).forEach(clearTimeout);
       chart?.destroy();
+      chart = undefined;
     },
 
     poll(kind, interval) {
@@ -494,8 +502,11 @@ Alpine.data("overview", () => {
     async drawChart() {
       const { default: Chart } = await import("chart.js/auto");
       await this.$nextTick();
+      if (!this.calls || !this.$refs.trend) return;
       const style = getComputedStyle(document.documentElement);
       const token = (name) => style.getPropertyValue(name).trim();
+      const muted = token("--color-text-muted");
+      const grid = token("--chart-grid");
       const labels = this.calls.trend.map((item) => dayjs(item.time).format(this.period === "24h" ? "HH:mm" : "MM-DD HH:mm"));
       const datasets = [["success", "成功", "--chart-1"], ["failed", "失败", "--chart-2"], ["running", "进行中", "--chart-3"]].map(([key, label, color]) => ({
         label,
@@ -505,14 +516,18 @@ Alpine.data("overview", () => {
         maxBarThickness: 20,
         stack: "calls",
       }));
+      Chart.defaults.color = muted;
       if (chart) {
         Object.assign(chart.data, { labels, datasets });
+        chart.options.plugins.legend.labels.color = muted;
+        chart.options.scales.x.ticks.color = muted;
+        chart.options.scales.y.ticks.color = muted;
+        chart.options.scales.y.grid.color = grid;
         chart.update("none");
         return;
       }
       Chart.defaults.font.family = token("--font-sans");
       Chart.defaults.font.size = 12;
-      Chart.defaults.color = token("--color-text-muted");
       chart = new Chart(this.$refs.trend, {
         type: "bar",
         data: { labels, datasets },
@@ -520,10 +535,10 @@ Alpine.data("overview", () => {
           maintainAspectRatio: false,
           animation: false,
           interaction: { mode: "index", intersect: false },
-          plugins: { legend: { position: "bottom", labels: { boxWidth: 8, boxHeight: 8, usePointStyle: true, pointStyle: "rectRounded" } } },
+          plugins: { legend: { position: "bottom", labels: { color: muted, boxWidth: 8, boxHeight: 8, usePointStyle: true, pointStyle: "rectRounded" } } },
           scales: {
-            x: { stacked: true, grid: { display: false }, border: { display: false }, ticks: { maxTicksLimit: 8, maxRotation: 0 } },
-            y: { stacked: true, beginAtZero: true, border: { display: false }, grid: { color: token("--chart-grid") }, ticks: { precision: 0 } },
+            x: { stacked: true, grid: { display: false }, border: { display: false }, ticks: { color: muted, maxTicksLimit: 8, maxRotation: 0 } },
+            y: { stacked: true, beginAtZero: true, border: { display: false }, grid: { color: grid }, ticks: { color: muted, precision: 0 } },
           },
         },
       });
@@ -2013,6 +2028,7 @@ function parseChangelog(content) {
 
 Alpine.store("app", {
   session: session.get(),
+  dark: localStorage.getItem(THEME_KEY) === "dark",
   path: "",
   bare: true,
   navOpen: false,
@@ -2042,6 +2058,11 @@ Alpine.store("app", {
     const [version, changelog] = await Promise.all([fetch(`${base}/VERSION`).then((r) => r.text()), fetch(`${base}/CHANGELOG.md`).then((r) => r.text())]).finally(() => this.checking = false);
     this.latest = version.split("\n")[0];
     this.releases = parseChangelog(changelog);
+  },
+  toggleTheme() {
+    this.dark = !this.dark;
+    localStorage.setItem(THEME_KEY, this.dark ? "dark" : "light");
+    applyTheme(this.dark);
   },
   logout() {
     session.clear();
