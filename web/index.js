@@ -1036,7 +1036,7 @@ Alpine.data("accounts", () => {
     status: "",
     loading: true,
     selected: [],
-    busy: "",
+    busy: null,
     models: { open: false, loading: false, items: [] },
     detail: null,
     detailTab: "info",
@@ -1121,7 +1121,7 @@ Alpine.data("accounts", () => {
       } catch (error) {
         toast(error.message);
       } finally {
-        this.busy = "";
+        this.busy = null;
       }
     },
 
@@ -1134,7 +1134,7 @@ Alpine.data("accounts", () => {
       } catch (error) {
         toast(error.message);
       } finally {
-        this.busy = "";
+        this.busy = null;
       }
     },
 
@@ -1146,7 +1146,7 @@ Alpine.data("accounts", () => {
       } catch (error) {
         toast(error.message);
       } finally {
-        this.busy = "";
+        this.busy = null;
       }
     },
 
@@ -1505,7 +1505,7 @@ Alpine.data("gallery", () => ({
   items: [],
   storage: null,
   loading: true,
-  busy: "",
+  busy: null,
   range: [],
   view: "card",
   page: 1,
@@ -1561,7 +1561,7 @@ Alpine.data("gallery", () => ({
     } catch (error) {
       toast(error.message);
     } finally {
-      this.busy = "";
+      this.busy = null;
     }
   },
 
@@ -1578,7 +1578,7 @@ Alpine.data("gallery", () => ({
   },
 
   downloadSelected() {
-    this.run("download", async () => saveBlob(await api.blob("/api/images/download", { method: "POST", body: { paths: this.selected } }), "images.zip"));
+    this.run("download", async () => saveBlob(await api.blob("/api/images/download", { method: "POST", body: { paths: [...this.selected] } }), "images.zip"));
   },
 
   async remove(body, title, text) {
@@ -1849,7 +1849,7 @@ Alpine.data("settings", () => ({
   config: null,
   saved: null,
   sensitiveWordsText: "",
-  busy: "",
+  busy: null,
   targetUrl: "https://chatgpt.com",
   reviewTestPrompt: "画一只在阳光下打盹的橘猫",
   results: {},
@@ -1899,7 +1899,7 @@ Alpine.data("settings", () => ({
     } catch (error) {
       toast(error.message);
     } finally {
-      this.busy = "";
+      this.busy = null;
     }
   },
 
