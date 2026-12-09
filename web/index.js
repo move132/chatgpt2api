@@ -1639,6 +1639,8 @@ const LOG_FIELDS = {
 
 Alpine.data("logs", () => {
   let timer;
+  let ticker;
+  let synced = new Map();
 
   return {
     items: [],
@@ -1654,21 +1656,38 @@ Alpine.data("logs", () => {
     detail: null,
     detailTab: "overview",
     refreshedAt: "",
+    now: performance.now(),
+    serverOffset: 0,
     label: (key) => LOG_FIELDS[key] ?? key,
     status: (log) => LOG_STATUS[log.detail.status],
     urls: (log) => log.detail.urls ?? [],
     thumb: (url) => url.replace("/images/", "/image-thumbnails/"),
-    duration: (log) => log.detail.status === "running" ? Math.max(0, Date.now() - dayjs(log.time).valueOf()) : log.detail.duration_ms,
+    duration(log) {
+      if (log.detail.status !== "running") return log.detail.duration_ms;
+      if (typeof log.elapsed_ms === "number") {
+        const delta = synced.has(log.id) ? Math.max(0, this.now - synced.get(log.id)) : 0;
+        return Math.round(log.elapsed_ms + delta);
+      }
+      const start = dayjs(log.time).valueOf();
+      if (!Number.isFinite(start)) return log.detail.duration_ms ?? 0;
+      return Math.max(0, Date.now() + this.serverOffset - start);
+    },
 
     init() {
       this.load();
       this.schedule();
+      ticker = setInterval(() => {
+        if (!document.hidden && (this.items.some((log) => log.detail.status === "running") || this.detail?.detail.status === "running")) {
+          this.now = performance.now();
+        }
+      }, 1000);
       this.$watch("auto", () => this.schedule());
       this.$watch("interval", () => this.schedule());
     },
 
     destroy() {
       clearInterval(timer);
+      clearInterval(ticker);
     },
 
     schedule() {
@@ -1680,6 +1699,13 @@ Alpine.data("logs", () => {
       const [start_date, end_date] = this.range;
       try {
         const data = await api(`/api/logs?${new URLSearchParams(Object.entries({ start_date, end_date, page: this.page, page_size: this.size }).filter(([, value]) => value))}`);
+        const fetchedAt = performance.now();
+        if (data.server_time) this.serverOffset = dayjs(data.server_time).valueOf() - Date.now();
+        const nextSynced = new Map();
+        if (this.detail && synced.has(this.detail.id)) nextSynced.set(this.detail.id, synced.get(this.detail.id));
+        for (const log of data.items) nextSynced.set(log.id, fetchedAt);
+        synced = nextSynced;
+        this.now = fetchedAt;
         this.items = data.items;
         this.total = data.total;
         if (this.detail) this.detail = data.items.find((log) => log.id === this.detail.id) ?? this.detail;
