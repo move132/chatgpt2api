@@ -1795,7 +1795,7 @@ Alpine.data("logs", () => {
 const SETTING_TABS = [
   { key: "global", label: "全局设置", fields: ["image_model_name", "default_upstream_model_name", "default_thinking_effort", "image_codex_model", "image_codex_image_model", "global_system_prompt"] },
   { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts"] },
-  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "remove_conversation_after_result", "sensitive_words"] },
+  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "remove_conversation_after_result", "sensitive_word_match_mode", "sensitive_words"] },
   { key: "review", label: "AI 审核", fields: ["ai_review"] },
   { key: "telegram", label: "Telegram 推送", fields: ["telegram"] },
   { key: "storage", label: "图片存储", fields: ["image_storage"] },
@@ -1806,6 +1806,7 @@ const SETTING_TABS = [
 function normalizeSettingsConfig(raw) {
   const next = JSON.parse(JSON.stringify(raw));
   next.sensitive_words = Array.isArray(next.sensitive_words) ? next.sensitive_words : [];
+  next.sensitive_word_match_mode = next.sensitive_word_match_mode === "exact" ? "exact" : "fuzzy";
   next.telegram = {
     chat_id: next.telegram?.chat_id ?? "",
     has_bot_token: Boolean(next.telegram?.has_bot_token),
@@ -1852,6 +1853,7 @@ Alpine.data("settings", () => ({
   reviewTestPrompt: "画一只在阳光下打盹的橘猫",
   results: {},
   onOff: [[true, "开启"], [false, "关闭"]],
+  sensitiveWordMatchModes: [["fuzzy", "模糊匹配"], ["exact", "完整匹配"]],
   reviewScopes: [["image", "仅生图"], ["all", "全部请求"]],
   reviewFailPolicies: [[true, "异常放行"], [false, "严格拦截"]],
   thinking: [["auto", "自动"], ["standard", "标准"], ["extended", "扩展"], ["max", "最大"]],

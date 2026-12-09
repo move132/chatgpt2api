@@ -24,9 +24,10 @@ type Config struct {
 	DefaultModel   string           `yaml:"default_upstream_model_name" json:"default_upstream_model_name"`
 	ThinkingEffort string           `yaml:"default_thinking_effort" json:"default_thinking_effort"`
 	ImageModelName string           `yaml:"image_model_name" json:"image_model_name"`
-	Telegram       TelegramSettings `yaml:"telegram" json:"telegram"`
-	SensitiveWords []string         `yaml:"sensitive_words" json:"sensitive_words"`
-	AIReview       AIReviewSettings `yaml:"ai_review" json:"ai_review"`
+	Telegram               TelegramSettings `yaml:"telegram" json:"telegram"`
+	SensitiveWords         []string         `yaml:"sensitive_words" json:"sensitive_words"`
+	SensitiveWordMatchMode string           `yaml:"sensitive_word_match_mode" json:"sensitive_word_match_mode"`
+	AIReview               AIReviewSettings `yaml:"ai_review" json:"ai_review"`
 	Account        AccountSettings  `yaml:"account" json:"account"`
 	Image          ImageSettings    `yaml:"image" json:"image"`
 	ProxyRuntime   ProxyRuntime     `yaml:"proxy_runtime" json:"proxy_runtime"`
@@ -42,6 +43,11 @@ type Config struct {
 
 // 未配置对外生图模型名称时使用的名称
 const defaultImageModelName = "gpt-image-2.6"
+
+const (
+	SensitiveWordMatchFuzzy = "fuzzy"
+	SensitiveWordMatchExact = "exact"
+)
 
 type TelegramSettings struct {
 	BotToken string `yaml:"bot_token" json:"-"`
@@ -121,7 +127,7 @@ func Load(path string) (*Config, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, SensitiveWords: []string{}, AIReview: AIReviewSettings{Scope: "image", FailOpen: true}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: false}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
+	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, SensitiveWords: []string{}, SensitiveWordMatchMode: SensitiveWordMatchFuzzy, AIReview: AIReviewSettings{Scope: "image", FailOpen: true}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: false}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
 	if len(data) > 0 {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, err
@@ -135,6 +141,7 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.Telegram = resolveTelegramSettings(cfg.Telegram, cfg.raw)
 	cfg.SensitiveWords = normalizeSensitiveWords(cfg.SensitiveWords)
+	cfg.SensitiveWordMatchMode = NormalizeSensitiveWordMatchMode(cfg.SensitiveWordMatchMode)
 	cfg.AIReview = resolveAIReviewSettings(cfg.AIReview, cfg.raw)
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	if cfg.DatabaseURL == "" {
@@ -181,14 +188,34 @@ func normalizeSensitiveWords(words []string) []string {
 	return result
 }
 
-func MatchSensitiveWord(prompt string, words []string) string {
+func NormalizeSensitiveWordMatchMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case SensitiveWordMatchExact:
+		return SensitiveWordMatchExact
+	default:
+		return SensitiveWordMatchFuzzy
+	}
+}
+
+func MatchSensitiveWord(prompt string, words []string, mode ...string) string {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return ""
 	}
+	matchMode := SensitiveWordMatchFuzzy
+	if len(mode) > 0 {
+		matchMode = NormalizeSensitiveWordMatchMode(mode[0])
+	}
 	lowerPrompt := strings.ToLower(prompt)
 	for _, word := range normalizeSensitiveWords(words) {
-		if strings.Contains(lowerPrompt, strings.ToLower(word)) {
+		lowerWord := strings.ToLower(word)
+		if matchMode == SensitiveWordMatchExact {
+			if lowerPrompt == lowerWord {
+				return word
+			}
+			continue
+		}
+		if strings.Contains(lowerPrompt, lowerWord) {
 			return word
 		}
 	}
@@ -319,6 +346,20 @@ func (c *Config) SensitiveWordList() []string {
 	return append([]string(nil), c.SensitiveWords...)
 }
 
+func (c *Config) SensitiveWordMatchModeValue() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return NormalizeSensitiveWordMatchMode(c.SensitiveWordMatchMode)
+}
+
+func (c *Config) MatchSensitiveWord(prompt string) string {
+	c.mu.RLock()
+	words := append([]string(nil), c.SensitiveWords...)
+	mode := c.SensitiveWordMatchMode
+	c.mu.RUnlock()
+	return MatchSensitiveWord(prompt, words, mode)
+}
+
 func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -388,6 +429,10 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		delete(c.raw, "chat_id")
 		delete(c.raw, "telegram_chat_id")
 		delete(values, "telegram")
+	}
+	if value, ok := values["sensitive_word_match_mode"]; ok {
+		c.raw["sensitive_word_match_mode"] = NormalizeSensitiveWordMatchMode(formatScalarString(value))
+		delete(values, "sensitive_word_match_mode")
 	}
 	if value, ok := values["ai_review"]; ok {
 		previous, _ := c.raw["ai_review"].(map[string]any)
@@ -506,6 +551,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	c.ImageModelName = current.ImageModelName
 	c.Telegram = resolveTelegramSettings(current.Telegram, c.raw)
 	c.SensitiveWords = normalizeSensitiveWords(current.SensitiveWords)
+	c.SensitiveWordMatchMode = NormalizeSensitiveWordMatchMode(current.SensitiveWordMatchMode)
 	c.AIReview = resolveAIReviewSettings(current.AIReview, c.raw)
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB
@@ -540,6 +586,7 @@ func (c *Config) publicLocked() map[string]any {
 	delete(storage, "webdav_password")
 	result["image_storage"] = storage
 	result["sensitive_words"] = append([]string{}, c.SensitiveWords...)
+	result["sensitive_word_match_mode"] = NormalizeSensitiveWordMatchMode(c.SensitiveWordMatchMode)
 	delete(result, "bot_token")
 	delete(result, "telegram_bot_token")
 	delete(result, "chat_id")

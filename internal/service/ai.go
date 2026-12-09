@@ -451,7 +451,7 @@ func (s *AIService) sensitiveWordFallback(ctx context.Context, request ImageRequ
 	if s.config == nil {
 		return nil, false, nil
 	}
-	matched := config.MatchSensitiveWord(request.Prompt, s.config.SensitiveWordList())
+	matched := s.config.MatchSensitiveWord(request.Prompt)
 	if matched == "" {
 		return nil, false, nil
 	}
@@ -463,6 +463,7 @@ func (s *AIService) sensitiveWordFallback(ctx context.Context, request ImageRequ
 	logJSONEvent(map[string]any{
 		"event":           "sensitive_word_fallback_image_returned",
 		"matched_word":    matched,
+		"match_mode":      s.config.SensitiveWordMatchModeValue(),
 		"model":           request.Model,
 		"requested_n":     request.Count,
 		"returned_n":      1,

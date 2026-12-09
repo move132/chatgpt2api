@@ -22,7 +22,10 @@ default_thinking_effort: auto
 # 单次请求体大小上限（MB），超出直接拒绝
 max_upload_mb: 50
 
-# 敏感词列表：提示词命中任意关键词（不区分大小写）时直接返回回退图片
+# 敏感词匹配方式：fuzzy（模糊匹配，提示词包含词条即命中，默认）或 exact（完整匹配，去除首尾空白后与词条完全一致时命中）；均不区分大小写
+sensitive_word_match_mode: fuzzy
+
+# 敏感词列表：按 sensitive_word_match_mode 命中任意词条时直接返回回退图片
 sensitive_words: []
 
 # AI 内容审核：在请求进入上游账号前调用审核模型判定 ALLOW / REJECT

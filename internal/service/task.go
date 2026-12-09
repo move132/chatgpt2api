@@ -59,7 +59,7 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	if s.config.BaseURL != "" {
 		request.BaseURL = s.config.BaseURL
 	}
-	if s.ai != nil && config.MatchSensitiveWord(request.Prompt, s.config.SensitiveWordList()) == "" {
+	if s.ai != nil && s.config.MatchSensitiveWord(request.Prompt) == "" {
 		path := map[string]string{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[kind]
 		if err := s.ai.ReviewImageRequest(ctx, request, nil); err != nil {
 			if s.ai.logs != nil {

@@ -1474,9 +1474,13 @@
                 <div class="setting-text"><div class="setting-name">任务结束后移除本地对话</div><p class="setting-desc">图片任务完成、失败或超时后，隐藏对应的对话记录。</p></div>
                 <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.remove_conversation_after_result === value }" @click="config.remove_conversation_after_result = value" x-text="label"></button></template></div>
               </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">敏感词匹配方式</div><p class="setting-desc" x-text="config.sensitive_word_match_mode === 'exact' ? '完整匹配：提示词去除首尾空白后与词条完全一致（不区分大小写）时命中。' : '模糊匹配：提示词包含任意词条（不区分大小写）时命中。'"></p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in sensitiveWordMatchModes"><button type="button" class="tab" :class="{ 'tab-active': config.sensitive_word_match_mode === value }" @click="config.sensitive_word_match_mode = value" x-text="label"></button></template></div>
+              </div>
               <div class="setting-row setting-row-block">
-                <div class="setting-text"><div class="setting-name">敏感词列表</div><p class="setting-desc">提示词命中任意词条（不区分大小写）时，直接返回备用图片。</p></div>
-                <textarea class="textarea textarea-sm mono" rows="5" x-model="sensitiveWordsText" @input="syncSensitiveWords()" placeholder="一行一个关键词，命中时返回备用图片"></textarea>
+                <div class="setting-text"><div class="setting-name">敏感词列表</div><p class="setting-desc" x-text="config.sensitive_word_match_mode === 'exact' ? '一行一个词条，提示词与任意词条完整匹配时直接返回备用图片。' : '一行一个关键词，提示词包含任意词条时直接返回备用图片。'"></p></div>
+                <textarea class="textarea textarea-sm mono" rows="5" x-model="sensitiveWordsText" @input="syncSensitiveWords()" :placeholder="config.sensitive_word_match_mode === 'exact' ? '一行一个词条，完整匹配时返回备用图片' : '一行一个关键词，模糊匹配时返回备用图片'"></textarea>
               </div>
             </div>
 
