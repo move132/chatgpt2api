@@ -80,7 +80,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 	if local && webdav {
 		storage = "both"
 	}
-	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Width: width, Height: height, CreatedAt: now.Format("2006-01-02 15:04:05")}
+	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Width: width, Height: height, CreatedAt: now.UTC().Format(time.RFC3339)}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.repo.SaveFile(ctx, item); err != nil {
@@ -206,7 +206,13 @@ func (s *ImageService) List(ctx context.Context, baseURL string, query string, s
 		}
 		items = append(items, item)
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt > items[j].CreatedAt })
+	sort.Slice(items, func(i, j int) bool {
+		ti, tj := fileTime(items[i].CreatedAt), fileTime(items[j].CreatedAt)
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return items[i].CreatedAt > items[j].CreatedAt
+	})
 	result := []map[string]any{}
 	apiBase := s.config.BaseURL
 	if apiBase == "" {
@@ -568,7 +574,14 @@ func localFile(rel string, path string, info os.FileInfo) repository.File {
 		}
 		file.Close()
 	}
-	return repository.File{Path: filepath.ToSlash(rel), Kind: "image", Name: filepath.Base(rel), Date: date, Size: info.Size(), Storage: "local", Local: true, Width: width, Height: height, CreatedAt: info.ModTime().Format("2006-01-02 15:04:05")}
+	return repository.File{Path: filepath.ToSlash(rel), Kind: "image", Name: filepath.Base(rel), Date: date, Size: info.Size(), Storage: "local", Local: true, Width: width, Height: height, CreatedAt: info.ModTime().UTC().Format(time.RFC3339)}
+}
+func fileTime(value string) time.Time {
+	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
+		return parsed
+	}
+	parsed, _ := time.ParseInLocation("2006-01-02 15:04:05", value, time.Local)
+	return parsed
 }
 func isImagePath(path string) bool {
 	name := filepath.Base(path)

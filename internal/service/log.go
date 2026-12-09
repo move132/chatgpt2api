@@ -28,7 +28,11 @@ func (s *LogService) List(ctx context.Context, startDate string, endDate string,
 }
 
 func (s *LogService) Create(ctx context.Context, summary string, detail map[string]any) (repository.Log, error) {
-	item := repository.Log{ID: uuid.NewString()[:32], Time: time.Now(), Summary: summary, Detail: detail}
+	return s.createAt(ctx, time.Now(), summary, detail)
+}
+
+func (s *LogService) createAt(ctx context.Context, at time.Time, summary string, detail map[string]any) (repository.Log, error) {
+	item := repository.Log{ID: uuid.NewString()[:32], Time: at, Summary: summary, Detail: detail}
 	return item, s.repo.SaveLog(ctx, item)
 }
 
@@ -36,7 +40,7 @@ func (s *LogService) NewCallLog(identity Identity, endpoint string, model string
 	if started.IsZero() {
 		started = time.Now()
 	}
-	stamp := started.Format("2006-01-02 15:04:05")
+	stamp := started.UTC().Format(time.RFC3339)
 	events := []map[string]any{{"time": stamp, "elapsed_ms": int64(0), "message": "调用已接收"}}
 	detail := map[string]any{"key_id": identity.ID, "key_name": identity.Name, "role": identity.Role, "endpoint": endpoint, "model": model, "started_at": stamp, "updated_at": stamp, "duration_ms": int64(0), "status": "running", "stage": "调用已接收", "events": events}
 	if requestText != "" {
@@ -47,7 +51,7 @@ func (s *LogService) NewCallLog(identity Identity, endpoint string, model string
 		detail["request_text"] = requestText
 	}
 	call := &CallLog{service: s, identity: identity, summary: summary, started: started, detail: detail, events: events}
-	item, err := s.Create(context.Background(), summary+"调用已接收", detail)
+	item, err := s.createAt(context.Background(), started, summary+"调用已接收", detail)
 	if err == nil {
 		call.id = item.ID
 	}
@@ -64,7 +68,7 @@ func (l *CallLog) Add(message string, detail map[string]any) {
 		return
 	}
 	now := time.Now()
-	event := map[string]any{"time": now.Format("2006-01-02 15:04:05"), "elapsed_ms": time.Since(l.started).Milliseconds(), "message": message}
+	event := map[string]any{"time": now.UTC().Format(time.RFC3339), "elapsed_ms": time.Since(l.started).Milliseconds(), "message": message}
 	if len(detail) > 0 {
 		event["detail"] = detail
 	}
@@ -85,7 +89,7 @@ func (l *CallLog) Update(detail map[string]any) {
 	for key, value := range detail {
 		l.detail[key] = value
 	}
-	l.detail["updated_at"], l.detail["duration_ms"] = time.Now().Format("2006-01-02 15:04:05"), time.Since(l.started).Milliseconds()
+	l.detail["updated_at"], l.detail["duration_ms"] = time.Now().UTC().Format(time.RFC3339), time.Since(l.started).Milliseconds()
 }
 
 func (l *CallLog) Save(suffix string, status string, detail map[string]any) {
@@ -102,7 +106,7 @@ func (l *CallLog) Save(suffix string, status string, detail map[string]any) {
 		l.detail[key] = value
 	}
 	now := time.Now()
-	event := map[string]any{"time": now.Format("2006-01-02 15:04:05"), "elapsed_ms": time.Since(l.started).Milliseconds(), "message": suffix}
+	event := map[string]any{"time": now.UTC().Format(time.RFC3339), "elapsed_ms": time.Since(l.started).Milliseconds(), "message": suffix}
 	l.events = append(l.events, event)
 	l.detail["ended_at"], l.detail["updated_at"], l.detail["duration_ms"], l.detail["status"], l.detail["stage"], l.detail["events"] = event["time"], event["time"], event["elapsed_ms"], status, suffix, l.events
 	l.persist(l.summary + suffix)

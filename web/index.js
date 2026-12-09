@@ -1624,6 +1624,7 @@ const LOG_STATUS = {
 
 const LOG_FIELDS = {
   duration_ms: "耗时（毫秒）",
+  ended_at: "结束时间",
   endpoint: "调用地址",
   key_id: "令牌 ID",
   key_name: "令牌名称",
@@ -1657,7 +1658,7 @@ Alpine.data("logs", () => {
     status: (log) => LOG_STATUS[log.detail.status],
     urls: (log) => log.detail.urls ?? [],
     thumb: (url) => url.replace("/images/", "/image-thumbnails/"),
-    duration: (log) => log.detail.status === "running" ? Date.now() - dayjs(log.detail.started_at).valueOf() : log.detail.duration_ms,
+    duration: (log) => log.detail.status === "running" ? Math.max(0, Date.now() - dayjs(log.time).valueOf()) : log.detail.duration_ms,
 
     init() {
       this.load();
@@ -1717,7 +1718,9 @@ Alpine.data("logs", () => {
     },
 
     get scalars() {
-      return Object.entries(this.detail.detail).filter(([key, value]) => !["urls", "events"].includes(key) && typeof value !== "object");
+      return Object.entries(this.detail.detail)
+        .filter(([key, value]) => !["urls", "events"].includes(key) && typeof value !== "object")
+        .map(([key, value]) => [key, ["started_at", "updated_at", "ended_at"].includes(key) ? fmtTime(value) : value]);
     },
 
     get json() {

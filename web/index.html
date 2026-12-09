@@ -1144,7 +1144,7 @@
                   <span class="gallery-meta num" x-text="$bytes(item.size) + ' · ' + item.width + ' × ' + item.height"></span>
                 </div>
                 <div class="row">
-                  <span class="grow truncate text-xs text-muted num" x-text="item.created_at"></span>
+                  <span class="grow truncate text-xs text-muted num" x-text="$time(item.created_at)"></span>
                   <button type="button" class="btn btn-ghost btn-xs btn-square tooltip" data-tip="下载" aria-label="下载" @click="download(item)"><ui-icon name="download" class="icon-sm"></ui-icon></button>
                   <button type="button" class="btn btn-ghost btn-xs btn-square tooltip" data-tip="复制地址" aria-label="复制地址" @click="$copy(item.url)"><ui-icon name="link-2" class="icon-sm"></ui-icon></button>
                   <button type="button" class="btn btn-ghost btn-xs btn-square tooltip text-danger" data-tip="删除" aria-label="删除" @click="remove({ paths: [item.rel] }, '删除图片', '删除后无法恢复。')"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
@@ -1171,7 +1171,7 @@
                       </button>
                     </td>
                     <td class="gallery-name"><span class="mono copyable truncate" title="点击复制地址" x-text="item.name" @click="$copy(item.url)"></span></td>
-                    <td class="num text-muted nowrap" x-text="item.created_at"></td>
+                    <td class="num text-muted nowrap" x-text="$time(item.created_at)"></td>
                     <td class="num nowrap" x-text="item.width + ' × ' + item.height"></td>
                     <td class="num nowrap" x-text="$bytes(item.size)"></td>
                     <td class="col-actions">
@@ -1344,7 +1344,7 @@
                       <div class="logs-step-body">
                         <div class="row row-between logs-step-head">
                           <span class="text-strong" x-text="event.message"></span>
-                          <span class="text-xs text-muted num"><span x-text="event.time"></span><span class="logs-elapsed" x-text="$duration(event.elapsed_ms)"></span></span>
+                          <span class="text-xs text-muted num"><span x-text="$time(event.time)"></span><span class="logs-elapsed" x-text="$duration(event.elapsed_ms)"></span></span>
                         </div>
                         <dl class="kv logs-event-kv tile mono text-xs" x-show="Object.keys(event.detail ?? {}).some((key) => key !== 'position')">
                           <template x-for="[key, value] in Object.entries(event.detail ?? {}).filter(([key]) => key !== 'position')" :key="key">
