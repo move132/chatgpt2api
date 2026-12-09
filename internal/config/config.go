@@ -25,6 +25,7 @@ type Config struct {
 	ThinkingEffort string           `yaml:"default_thinking_effort" json:"default_thinking_effort"`
 	ImageModelName string           `yaml:"image_model_name" json:"image_model_name"`
 	Telegram               TelegramSettings `yaml:"telegram" json:"telegram"`
+	SensitiveWordsEnabled  bool             `yaml:"sensitive_words_enabled" json:"sensitive_words_enabled"`
 	SensitiveWords         []string         `yaml:"sensitive_words" json:"sensitive_words"`
 	SensitiveWordMatchMode string           `yaml:"sensitive_word_match_mode" json:"sensitive_word_match_mode"`
 	AIReview               AIReviewSettings `yaml:"ai_review" json:"ai_review"`
@@ -141,6 +142,7 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.Telegram = resolveTelegramSettings(cfg.Telegram, cfg.raw)
 	cfg.SensitiveWords = normalizeSensitiveWords(cfg.SensitiveWords)
+	cfg.SensitiveWordsEnabled = resolveSensitiveWordsEnabled(cfg.SensitiveWordsEnabled, cfg.SensitiveWords, cfg.raw)
 	cfg.SensitiveWordMatchMode = NormalizeSensitiveWordMatchMode(cfg.SensitiveWordMatchMode)
 	cfg.AIReview = resolveAIReviewSettings(cfg.AIReview, cfg.raw)
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
@@ -186,6 +188,15 @@ func normalizeSensitiveWords(words []string) []string {
 		result = append(result, word)
 	}
 	return result
+}
+
+func resolveSensitiveWordsEnabled(base bool, words []string, raw map[string]any) bool {
+	if raw != nil {
+		if _, exists := raw["sensitive_words_enabled"]; exists {
+			return base
+		}
+	}
+	return len(words) > 0
 }
 
 func NormalizeSensitiveWordMatchMode(mode string) string {
@@ -352,11 +363,21 @@ func (c *Config) SensitiveWordMatchModeValue() string {
 	return NormalizeSensitiveWordMatchMode(c.SensitiveWordMatchMode)
 }
 
+func (c *Config) SensitiveWordsEnabledValue() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.SensitiveWordsEnabled
+}
+
 func (c *Config) MatchSensitiveWord(prompt string) string {
 	c.mu.RLock()
+	enabled := c.SensitiveWordsEnabled
 	words := append([]string(nil), c.SensitiveWords...)
 	mode := c.SensitiveWordMatchMode
 	c.mu.RUnlock()
+	if !enabled {
+		return ""
+	}
 	return MatchSensitiveWord(prompt, words, mode)
 }
 
@@ -429,6 +450,12 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		delete(c.raw, "chat_id")
 		delete(c.raw, "telegram_chat_id")
 		delete(values, "telegram")
+	}
+	if value, ok := values["sensitive_words_enabled"]; ok {
+		if enabled, ok := value.(bool); ok {
+			c.raw["sensitive_words_enabled"] = enabled
+		}
+		delete(values, "sensitive_words_enabled")
 	}
 	if value, ok := values["sensitive_word_match_mode"]; ok {
 		c.raw["sensitive_word_match_mode"] = NormalizeSensitiveWordMatchMode(formatScalarString(value))
@@ -551,6 +578,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	c.ImageModelName = current.ImageModelName
 	c.Telegram = resolveTelegramSettings(current.Telegram, c.raw)
 	c.SensitiveWords = normalizeSensitiveWords(current.SensitiveWords)
+	c.SensitiveWordsEnabled = resolveSensitiveWordsEnabled(current.SensitiveWordsEnabled, c.SensitiveWords, c.raw)
 	c.SensitiveWordMatchMode = NormalizeSensitiveWordMatchMode(current.SensitiveWordMatchMode)
 	c.AIReview = resolveAIReviewSettings(current.AIReview, c.raw)
 	if current.MaxUploadMB > 0 {
@@ -585,6 +613,7 @@ func (c *Config) publicLocked() map[string]any {
 	storage["has_webdav_password"] = c.Image.Storage.WebDAVPassword != ""
 	delete(storage, "webdav_password")
 	result["image_storage"] = storage
+	result["sensitive_words_enabled"] = c.SensitiveWordsEnabled
 	result["sensitive_words"] = append([]string{}, c.SensitiveWords...)
 	result["sensitive_word_match_mode"] = NormalizeSensitiveWordMatchMode(c.SensitiveWordMatchMode)
 	delete(result, "bot_token")

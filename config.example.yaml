@@ -22,6 +22,9 @@ default_thinking_effort: auto
 # 单次请求体大小上限（MB），超出直接拒绝
 max_upload_mb: 50
 
+# 是否启用敏感词拦截
+sensitive_words_enabled: false
+
 # 敏感词匹配方式：fuzzy（模糊匹配，提示词包含词条即命中，默认）或 exact（完整匹配，去除首尾空白后与词条完全一致时命中）；均不区分大小写
 sensitive_word_match_mode: fuzzy
 
