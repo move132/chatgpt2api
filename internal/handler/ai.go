@@ -68,6 +68,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
+	rawMessages := messages
 	functionTools := hasFunctionTools(body["tools"])
 	messages = h.service.PrepareMessages(messages)
 	messages = protocol.WithToolPrompt(messages, body["tools"], body["tool_choice"])
@@ -84,6 +85,9 @@ func (h *AIHandler) chat(c *gin.Context) {
 	}
 	requestData, _ := json.Marshal(messages)
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "文本生成", string(requestData), time.Now())
+	if h.rejectOnTextReview(c, rawMessages, callLog) {
+		return
+	}
 	cacheKey := h.service.ProtocolCacheKey("chat.completions", body, messages, stream)
 	if stream {
 		var cached []gin.H
@@ -275,6 +279,9 @@ func (h *AIHandler) responses(c *gin.Context) {
 		c.JSON(http.StatusOK, response)
 		return
 	}
+	if !isImageGeneration && h.rejectOnTextReview(c, rawMessages, callLog) {
+		return
+	}
 	cacheKey := h.service.ProtocolCacheKey("responses", body, messages, stream)
 	if stream {
 		if !search {
@@ -404,12 +411,16 @@ func (h *AIHandler) messages(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
+	rawMessages := messages
 	messages = h.service.PrepareMessages(messages)
 	messages = protocol.WithToolPrompt(messages, body["tools"], body["tool_choice"])
 	stream, _ := body["stream"].(bool)
 	id := service.NewID("msg_")
 	requestData, _ := json.Marshal(messages)
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Messages", string(requestData), time.Now())
+	if h.rejectOnTextReview(c, rawMessages, callLog) {
+		return
+	}
 	if stream {
 		startSSE(c)
 		writeAnthropic(c, "message_start", gin.H{"type": "message_start", "message": gin.H{"id": id, "type": "message", "role": "assistant", "content": []any{}, "model": model, "stop_reason": nil, "usage": gin.H{"input_tokens": service.CountMessageTokens(messages, model), "output_tokens": 0}}})
@@ -1084,6 +1095,26 @@ func imageModalityRequested(value any) bool {
 		}
 	}
 	return false
+}
+
+func (h *AIHandler) rejectOnTextReview(c *gin.Context, messages []map[string]any, callLog *service.CallLog) bool {
+	if h.service == nil {
+		return false
+	}
+	err := h.service.ReviewTextMessages(c.Request.Context(), messages, callLog)
+	if err == nil {
+		return false
+	}
+	if callLog != nil {
+		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
+	}
+	status := http.StatusBadRequest
+	var reviewErr *service.ReviewError
+	if errors.As(err, &reviewErr) && reviewErr.Status != 0 {
+		status = reviewErr.Status
+	}
+	writeError(c, status, err)
+	return true
 }
 
 func writeImageError(c *gin.Context, err error) {

@@ -40,7 +40,7 @@ func main() {
 	authService := service.NewAuthService(repo, cfg.APIKey)
 	taskService := service.NewTaskService(repo, aiService, cfg)
 	authHandler := handler.NewAuthHandler(authService, cfg.Version)
-	systemHandler := handler.NewSystemHandler(cfg, proxyService)
+	systemHandler := handler.NewSystemHandler(cfg, proxyService, aiService)
 	engine := gin.New()
 	engine.Use(gin.Recovery(), handler.CORS, handler.LimitBody(cfg))
 	authHandler.RegisterLogin(engine)

@@ -75,6 +75,11 @@ func writeTask(c *gin.Context, item repository.Task, err error) {
 		writeError(c, http.StatusTooManyRequests, err)
 		return
 	}
+	var reviewErr *service.ReviewError
+	if errors.As(err, &reviewErr) && reviewErr.Status != 0 {
+		writeError(c, reviewErr.Status, reviewErr)
+		return
+	}
 	writeResult(c, taskResponse(item), err)
 }
 func splitQuery(value string) []string {

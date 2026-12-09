@@ -1480,6 +1480,55 @@
               </div>
             </div>
 
+            <!-- AI 审核 -->
+            <div x-show="tab === 'review'">
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">启用 AI 审核</div><p class="setting-desc">开启后在请求进入上游账号前先调用审核模型，审核不通过将直接拒绝，减少违规内容触发风控或封号的风险。</p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.ai_review.enabled === value }" @click="config.ai_review.enabled = value" x-text="label"></button></template></div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">审核范围</div><p class="setting-desc">选择仅审核生图请求，或同时审核文本对话请求。</p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in reviewScopes"><button type="button" class="tab" :class="{ 'tab-active': config.ai_review.scope === value }" @click="config.ai_review.scope = value" x-text="label"></button></template></div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">审核参考图片</div><p class="setting-desc">开启后图生图或带图请求会附带图片一并送审，需使用支持视觉理解的审核模型。</p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.ai_review.review_images === value }" @click="config.ai_review.review_images = value" x-text="label"></button></template></div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">异常策略</div><p class="setting-desc">审核服务异常、超时或返回结果不明确时的处理方式。</p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in reviewFailPolicies"><button type="button" class="tab" :class="{ 'tab-active': config.ai_review.fail_open === value }" @click="config.ai_review.fail_open = value" x-text="label"></button></template></div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">Base URL</div><p class="setting-desc">兼容 OpenAI Chat Completions 协议的接口地址。</p></div>
+                <input class="input input-sm mono" x-model="config.ai_review.base_url" @input="results.review = null" placeholder="https://api.openai.com">
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">API Key</div><p class="setting-desc" x-text="config.ai_review.clear_api_key ? '保存后将清除已存 API Key。' : config.ai_review.has_api_key ? '已配置 API Key，留空保存不会清除；保存后不再显示原值。' : '调用审核模型使用的密钥。'"></p></div>
+                <div class="input-group">
+                  <input type="password" class="input input-sm mono" x-model="config.ai_review.api_key" @input="if (config.ai_review.api_key) config.ai_review.clear_api_key = false; results.review = null" autocomplete="new-password" placeholder="sk-...">
+                  <button type="button" class="btn btn-sm" x-show="config.ai_review.has_api_key && !config.ai_review.clear_api_key && !config.ai_review.api_key" @click="config.ai_review.clear_api_key = true">清除</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">Model</div><p class="setting-desc">用于执行内容安全判定的模型名称。</p></div>
+                <input class="input input-sm mono" x-model="config.ai_review.model" @input="results.review = null" placeholder="gpt-4o-mini">
+              </div>
+              <div class="setting-row setting-row-block">
+                <div class="setting-text"><div class="setting-name">审核提示词</div><p class="setting-desc">留空时使用默认审核提示词，要求模型仅输出 ALLOW 或 REJECT。</p></div>
+                <textarea class="textarea textarea-sm" rows="6" x-model="config.ai_review.prompt" @input="results.review = null" placeholder="判断用户请求是否允许。只回答 ALLOW 或 REJECT。"></textarea>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">测试审核</div><p class="setting-desc">先保存当前设置，再使用测试提示词验证审核模型连通性与判定结果。</p></div>
+                <div class="vstack vstack-xs">
+                  <div class="input-group">
+                    <input class="input input-sm" x-model="reviewTestPrompt" placeholder="画一只在阳光下打盹的橘猫">
+                    <button type="button" class="btn btn-sm" :disabled="busy || !config.ai_review.base_url || !config.ai_review.model || (!config.ai_review.api_key && (!config.ai_review.has_api_key || config.ai_review.clear_api_key))" @click="testAIReview()"><span class="loading loading-spinner loading-xs" x-show="busy === 'test-review'"></span>测试</button>
+                  </div>
+                  <span class="text-xs" :class="results.review?.ok ? 'text-success' : 'text-danger'" x-show="results.review" x-text="results.review?.text"></span>
+                </div>
+              </div>
+            </div>
+
             <!-- Telegram 推送 -->
             <div x-show="tab === 'telegram'">
               <div class="setting-row">

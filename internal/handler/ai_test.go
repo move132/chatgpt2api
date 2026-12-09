@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
+	"github.com/basketikun/chatgpt2api/internal/repository"
 	"github.com/basketikun/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -264,5 +265,42 @@ func TestImageRequestFromMessagesSkipsSystemPrompt(t *testing.T) {
 	req := imageRequestFromMessages(messages, "gpt-4.1", map[string]any{}, "http://localhost:3000")
 	if req.Prompt != "敏感词" {
 		t.Fatalf("Prompt = %q, want %q", req.Prompt, "敏感词")
+	}
+}
+
+func TestAIReviewErrorHandlingInImageAndTaskHandlers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	_ = os.WriteFile(cfgPath, []byte("api-key: test\nai_review:\n  enabled: true\n  base_url: https://review.example.com\n"), 0600)
+	t.Setenv("CHATGPT2API_AUTH_KEY", "")
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aiSvc := service.NewAIService(nil, nil, nil, nil, nil, cfg)
+
+	// Verify ImageError from AI review produces HTTP 400 JSON error.
+	_, err = aiSvc.Images(t.Context(), service.ImageRequest{Prompt: "draw a cat", Count: 1}, nil)
+	if err == nil {
+		t.Fatal("expected error for incomplete ai_review config")
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	writeImageError(c, err)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ai_review_config_incomplete") {
+		t.Fatalf("writeImageError status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Verify writeTask maps ReviewError status code accurately.
+	recTask := httptest.NewRecorder()
+	cTask, _ := gin.CreateTestContext(recTask)
+	writeTask(cTask, repository.Task{}, &service.ReviewError{
+		Err:    err,
+		Status: http.StatusServiceUnavailable,
+		Type:   "server_error",
+		Code:   "ai_review_unavailable",
+	})
+	if recTask.Code != http.StatusServiceUnavailable {
+		t.Fatalf("writeTask status = %d, want 503", recTask.Code)
 	}
 }

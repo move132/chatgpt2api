@@ -59,6 +59,17 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	if s.config.BaseURL != "" {
 		request.BaseURL = s.config.BaseURL
 	}
+	if s.ai != nil && config.MatchSensitiveWord(request.Prompt, s.config.SensitiveWordList()) == "" {
+		path := map[string]string{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[kind]
+		if err := s.ai.ReviewImageRequest(ctx, request, nil); err != nil {
+			if s.ai.logs != nil {
+				callLog := s.ai.logs.NewCallLog(identity, path, request.Model, kind+" ", request.Prompt, time.Now())
+				callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
+			}
+			return repository.Task{}, err
+		}
+		request.Reviewed = true
+	}
 	taskTitle := title(request.Prompt)
 	if historyID != nil {
 		if history, err := s.repo.Task(ctx, identity.ID, *historyID); err == nil {

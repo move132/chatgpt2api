@@ -26,6 +26,7 @@ type Config struct {
 	ImageModelName string           `yaml:"image_model_name" json:"image_model_name"`
 	Telegram       TelegramSettings `yaml:"telegram" json:"telegram"`
 	SensitiveWords []string         `yaml:"sensitive_words" json:"sensitive_words"`
+	AIReview       AIReviewSettings `yaml:"ai_review" json:"ai_review"`
 	Account        AccountSettings  `yaml:"account" json:"account"`
 	Image          ImageSettings    `yaml:"image" json:"image"`
 	ProxyRuntime   ProxyRuntime     `yaml:"proxy_runtime" json:"proxy_runtime"`
@@ -45,6 +46,17 @@ const defaultImageModelName = "gpt-image-2.6"
 type TelegramSettings struct {
 	BotToken string `yaml:"bot_token" json:"-"`
 	ChatID   string `yaml:"chat_id" json:"chat_id"`
+}
+
+type AIReviewSettings struct {
+	Enabled      bool   `yaml:"enabled" json:"enabled"`
+	BaseURL      string `yaml:"base_url" json:"base_url"`
+	APIKey       string `yaml:"api_key" json:"-"`
+	Model        string `yaml:"model" json:"model"`
+	Prompt       string `yaml:"prompt" json:"prompt"`
+	Scope        string `yaml:"scope" json:"scope"`
+	ReviewImages bool   `yaml:"review_images" json:"review_images"`
+	FailOpen     bool   `yaml:"fail_open" json:"fail_open"`
 }
 
 type AccountSettings struct {
@@ -109,7 +121,7 @@ func Load(path string) (*Config, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, SensitiveWords: []string{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: false}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
+	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, SensitiveWords: []string{}, AIReview: AIReviewSettings{Scope: "image", FailOpen: true}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: false}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
 	if len(data) > 0 {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, err
@@ -123,6 +135,7 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.Telegram = resolveTelegramSettings(cfg.Telegram, cfg.raw)
 	cfg.SensitiveWords = normalizeSensitiveWords(cfg.SensitiveWords)
+	cfg.AIReview = resolveAIReviewSettings(cfg.AIReview, cfg.raw)
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	if cfg.DatabaseURL == "" {
 		cfg.DatabaseURL = "sqlite:///" + filepath.Join("data", "chatgpt2api.db")
@@ -236,6 +249,43 @@ func resolveTelegramSettings(base TelegramSettings, raw map[string]any) Telegram
 	return result
 }
 
+func resolveAIReviewSettings(base AIReviewSettings, raw map[string]any) AIReviewSettings {
+	result := AIReviewSettings{
+		Enabled:      base.Enabled,
+		BaseURL:      strings.TrimSpace(base.BaseURL),
+		APIKey:       strings.TrimSpace(base.APIKey),
+		Model:        strings.TrimSpace(base.Model),
+		Prompt:       strings.TrimSpace(base.Prompt),
+		Scope:        normalizeAIReviewScope(base.Scope),
+		ReviewImages: base.ReviewImages,
+		FailOpen:     base.FailOpen,
+	}
+	section, _ := raw["ai_review"].(map[string]any)
+	if section == nil {
+		result.FailOpen = true
+		return result
+	}
+	if _, exists := section["fail_open"]; !exists {
+		result.FailOpen = true
+	}
+	return result
+}
+
+func normalizeAIReviewScope(scope string) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "all":
+		return "all"
+	default:
+		return "image"
+	}
+}
+
+func (c *Config) AIReviewSettings() AIReviewSettings {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.AIReview
+}
+
 // validateBind 只接受裸的监听地址（IP 或主机名），端口必须通过 PORT 配置。
 // 否则 net.JoinHostPort 会把 "127.0.0.1:8080" 当成主机名，启动时只报难以理解的解析错误。
 func validateBind(value string) error {
@@ -339,6 +389,88 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		delete(c.raw, "telegram_chat_id")
 		delete(values, "telegram")
 	}
+	if value, ok := values["ai_review"]; ok {
+		previous, _ := c.raw["ai_review"].(map[string]any)
+		incoming, _ := value.(map[string]any)
+		next := map[string]any{
+			"enabled":       false,
+			"base_url":      "",
+			"api_key":       "",
+			"model":         "",
+			"prompt":        "",
+			"scope":         "image",
+			"review_images": false,
+			"fail_open":     true,
+		}
+		if previous != nil {
+			if enabled, ok := previous["enabled"].(bool); ok {
+				next["enabled"] = enabled
+			}
+			if baseURL := formatScalarString(previous["base_url"]); baseURL != "" {
+				next["base_url"] = baseURL
+			}
+			if apiKey := formatScalarString(previous["api_key"]); apiKey != "" {
+				next["api_key"] = apiKey
+			}
+			if model := formatScalarString(previous["model"]); model != "" {
+				next["model"] = model
+			}
+			if prompt, ok := previous["prompt"].(string); ok {
+				next["prompt"] = strings.TrimSpace(prompt)
+			}
+			if scope := formatScalarString(previous["scope"]); scope != "" {
+				next["scope"] = normalizeAIReviewScope(scope)
+			}
+			if reviewImages, ok := previous["review_images"].(bool); ok {
+				next["review_images"] = reviewImages
+			}
+			if failOpen, ok := previous["fail_open"].(bool); ok {
+				next["fail_open"] = failOpen
+			}
+		}
+		if incoming != nil {
+			if enabled, exists := incoming["enabled"]; exists {
+				if v, ok := enabled.(bool); ok {
+					next["enabled"] = v
+				}
+			}
+			if baseURL, exists := incoming["base_url"]; exists {
+				next["base_url"] = formatScalarString(baseURL)
+			}
+			if clearKey, _ := incoming["clear_api_key"].(bool); clearKey {
+				next["api_key"] = ""
+			} else if rawKey, exists := incoming["api_key"]; exists && rawKey != nil {
+				if apiKey := formatScalarString(rawKey); apiKey != "" {
+					next["api_key"] = apiKey
+				}
+			}
+			if model, exists := incoming["model"]; exists {
+				next["model"] = formatScalarString(model)
+			}
+			if prompt, exists := incoming["prompt"]; exists {
+				if v, ok := prompt.(string); ok {
+					next["prompt"] = strings.TrimSpace(v)
+				} else if prompt == nil {
+					next["prompt"] = ""
+				}
+			}
+			if scope, exists := incoming["scope"]; exists {
+				next["scope"] = normalizeAIReviewScope(formatScalarString(scope))
+			}
+			if reviewImages, exists := incoming["review_images"]; exists {
+				if v, ok := reviewImages.(bool); ok {
+					next["review_images"] = v
+				}
+			}
+			if failOpen, exists := incoming["fail_open"]; exists {
+				if v, ok := failOpen.(bool); ok {
+					next["fail_open"] = v
+				}
+			}
+		}
+		c.raw["ai_review"] = next
+		delete(values, "ai_review")
+	}
 	if value, ok := values["image_storage"]; ok {
 		if storage, ok := value.(map[string]any); ok {
 			previous, _ := image["storage"].(map[string]any)
@@ -374,6 +506,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	c.ImageModelName = current.ImageModelName
 	c.Telegram = resolveTelegramSettings(current.Telegram, c.raw)
 	c.SensitiveWords = normalizeSensitiveWords(current.SensitiveWords)
+	c.AIReview = resolveAIReviewSettings(current.AIReview, c.raw)
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB
 	}
@@ -414,6 +547,16 @@ func (c *Config) publicLocked() map[string]any {
 	result["telegram"] = map[string]any{
 		"chat_id":       c.Telegram.ChatID,
 		"has_bot_token": c.Telegram.BotToken != "",
+	}
+	result["ai_review"] = map[string]any{
+		"enabled":       c.AIReview.Enabled,
+		"base_url":      c.AIReview.BaseURL,
+		"has_api_key":   c.AIReview.APIKey != "",
+		"model":         c.AIReview.Model,
+		"prompt":        c.AIReview.Prompt,
+		"scope":         c.AIReview.Scope,
+		"review_images": c.AIReview.ReviewImages,
+		"fail_open":     c.AIReview.FailOpen,
 	}
 	maskSecrets(result)
 	return result

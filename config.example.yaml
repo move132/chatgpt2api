@@ -25,6 +25,25 @@ max_upload_mb: 50
 # 敏感词列表：提示词命中任意关键词（不区分大小写）时直接返回回退图片
 sensitive_words: []
 
+# AI 内容审核：在请求进入上游账号前调用审核模型判定 ALLOW / REJECT
+ai_review:
+  # 是否启用 AI 审核
+  enabled: false
+  # 兼容 OpenAI Chat Completions 的接口地址（如 https://api.openai.com）
+  base_url: ""
+  # 审核模型 API Key
+  api_key: ""
+  # 审核模型名称（开启 review_images 时需使用支持视觉理解的模型）
+  model: ""
+  # 自定义审核提示词，留空时使用默认提示词
+  prompt: ""
+  # 审核范围：image（仅生图请求，默认）或 all（生图与文本对话全部请求）
+  scope: image
+  # 是否将参考图片一并发送给审核模型（需要多模态视觉模型）
+  review_images: false
+  # 审核服务异常或回复不明确时是否放行（true 放行，false 返回 503 拦截）
+  fail_open: true
+
 # Telegram 图片通知（也可通过 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 环境变量配置）
 telegram:
   bot_token: ""

@@ -12,10 +12,11 @@ import (
 type SystemHandler struct {
 	config *config.Config
 	proxy  *service.ProxyService
+	ai     *service.AIService
 }
 
-func NewSystemHandler(config *config.Config, proxy *service.ProxyService) *SystemHandler {
-	return &SystemHandler{config: config, proxy: proxy}
+func NewSystemHandler(config *config.Config, proxy *service.ProxyService, ai *service.AIService) *SystemHandler {
+	return &SystemHandler{config: config, proxy: proxy, ai: ai}
 }
 
 func (h *SystemHandler) RegisterVersion(router *gin.Engine) { router.GET("/version", h.version) }
@@ -25,6 +26,7 @@ func (h *SystemHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/settings", h.updateSettings)
 	router.POST("/proxy/test", h.testProxy)
 	router.POST("/proxy/clearance/test", h.testClearance)
+	router.POST("/ai-review/test", h.testAIReview)
 }
 
 func (h *SystemHandler) testProxy(c *gin.Context) {
@@ -67,9 +69,25 @@ func (h *SystemHandler) updateSettings(c *gin.Context) {
 	writeResult(c, gin.H{"config": result}, err)
 }
 
+func (h *SystemHandler) testAIReview(c *gin.Context) {
+	var body AIReviewTestRequest
+	if err := c.ShouldBindJSON(&body); err != nil && err.Error() != "EOF" {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	if h.ai == nil {
+		writeError(c, http.StatusServiceUnavailable, errors.New("审核服务未初始化"))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"result": h.ai.TestAIReview(c.Request.Context(), body.Prompt)})
+}
+
 type ProxyTestRequest struct {
 	URL string `json:"url"`
 }
 type ClearanceTestRequest struct {
 	TargetURL string `json:"target_url" binding:"required"`
+}
+type AIReviewTestRequest struct {
+	Prompt string `json:"prompt"`
 }

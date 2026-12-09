@@ -67,6 +67,7 @@ type ImageRequest struct {
 	Masks          [][]byte
 	MaskNames      []string
 	MaskMIMEs      []string
+	Reviewed       bool
 }
 type ImageResult struct {
 	B64           string
@@ -512,6 +513,15 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		}
 		return nil, err
 	}
+	if !request.Reviewed {
+		if err := s.ReviewImageRequest(ctx, request, callLog); err != nil {
+			imageErr := newImageError(err)
+			if callLog != nil {
+				callLog.Save("调用失败", "failed", map[string]any{"error": imageErr.Error()})
+			}
+			return nil, imageErr
+		}
+	}
 	request.Images = applyMasks(request.Images, request.Masks)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -583,6 +593,10 @@ func newImageError(err error) *ImageError {
 	var imageErr *ImageError
 	if errors.As(err, &imageErr) {
 		return imageErr
+	}
+	var reviewErr *ReviewError
+	if errors.As(err, &reviewErr) {
+		return &ImageError{Err: reviewErr.Err, Status: reviewErr.Status, Type: reviewErr.Type, Code: reviewErr.Code}
 	}
 	var genErr *chatgpt.ImageGenerationError
 	if errors.As(err, &genErr) {

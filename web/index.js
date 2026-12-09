@@ -1796,6 +1796,7 @@ const SETTING_TABS = [
   { key: "global", label: "全局设置", fields: ["image_model_name", "default_upstream_model_name", "default_thinking_effort", "image_codex_model", "image_codex_image_model", "global_system_prompt"] },
   { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts"] },
   { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "remove_conversation_after_result", "sensitive_words"] },
+  { key: "review", label: "AI 审核", fields: ["ai_review"] },
   { key: "telegram", label: "Telegram 推送", fields: ["telegram"] },
   { key: "storage", label: "图片存储", fields: ["image_storage"] },
   { key: "proxy", label: "网络代理", fields: ["proxy"] },
@@ -1810,6 +1811,18 @@ function normalizeSettingsConfig(raw) {
     has_bot_token: Boolean(next.telegram?.has_bot_token),
     bot_token: "",
     clear_bot_token: false,
+  };
+  next.ai_review = {
+    enabled: Boolean(next.ai_review?.enabled),
+    base_url: next.ai_review?.base_url ?? "",
+    has_api_key: Boolean(next.ai_review?.has_api_key),
+    api_key: "",
+    clear_api_key: false,
+    model: next.ai_review?.model ?? "",
+    prompt: next.ai_review?.prompt ?? "",
+    scope: next.ai_review?.scope === "all" ? "all" : "image",
+    review_images: Boolean(next.ai_review?.review_images),
+    fail_open: next.ai_review?.fail_open !== false,
   };
   return next;
 }
@@ -1836,8 +1849,11 @@ Alpine.data("settings", () => ({
   sensitiveWordsText: "",
   busy: "",
   targetUrl: "https://chatgpt.com",
+  reviewTestPrompt: "画一只在阳光下打盹的橘猫",
   results: {},
   onOff: [[true, "开启"], [false, "关闭"]],
+  reviewScopes: [["image", "仅生图"], ["all", "全部请求"]],
+  reviewFailPolicies: [[true, "异常放行"], [false, "严格拦截"]],
   thinking: [["auto", "自动"], ["standard", "标准"], ["extended", "扩展"], ["max", "最大"]],
   storageModes: [["local", "仅本机"], ["webdav", "仅 WebDAV"], ["both", "本机和 WebDAV"]],
   egressModes: [["direct", "直连"], ["single_proxy", "单代理 / WARP"]],
@@ -1948,6 +1964,18 @@ Alpine.data("settings", () => ({
       await this.save();
       const { result } = await api("/api/proxy/clearance/test", { method: "POST", body: { target_url: this.targetUrl } });
       this.results.clearance = { ok: result.ok, text: result.ok ? `获取成功：${result.has_cookies ? "已取得 Cookie" : "未取得 Cookie"}，${result.latency_ms} ms` : `获取失败：${result.error ?? result.status}（${result.latency_ms} ms）` };
+    });
+  },
+
+  testAIReview() {
+    this.run("test-review", async () => {
+      await this.save();
+      const { result } = await api("/api/ai-review/test", { method: "POST", body: { prompt: this.reviewTestPrompt } });
+      const decisionLabel = result.decision === "allow" ? "ALLOW（放行）" : result.decision === "reject" ? "REJECT（拒绝）" : result.raw || "未知";
+      this.results.review = {
+        ok: result.ok,
+        text: result.ok ? `测试通过：判定 ${decisionLabel}，${result.latency_ms} ms` : `测试失败：${result.error}${result.raw ? `（返回：${result.raw}）` : ""}（${result.latency_ms} ms）`,
+      };
     });
   },
 }));
