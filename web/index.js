@@ -1658,10 +1658,43 @@ Alpine.data("logs", () => {
     refreshedAt: "",
     now: performance.now(),
     serverOffset: 0,
+    errorPopover: { open: false, text: "", style: "" },
     label: (key) => LOG_FIELDS[key] ?? key,
     status: (log) => LOG_STATUS[log.detail.status],
     urls: (log) => log.detail.urls ?? [],
     thumb: (url) => url.replace("/images/", "/image-thumbnails/"),
+    errorTip(log) {
+      if (log.detail.status !== "failed") return "";
+      let message = errorText(log.detail.error);
+      if (!message) {
+        const events = log.detail.events ?? [];
+        for (let i = events.length - 1; i >= 0; i--) {
+          message = errorText(events[i]?.detail?.error);
+          if (message) break;
+        }
+      }
+      message ||= log.detail.stage || "";
+      return message.length > 400 ? `${message.slice(0, 400)}…` : message;
+    },
+    showErrorTip(log, el) {
+      const text = this.errorTip(log);
+      if (!text) return;
+      const rect = el.getBoundingClientRect();
+      this.errorPopover = { open: true, text, style: `left:${rect.left}px;top:${rect.bottom + 8}px;visibility:hidden` };
+      this.$nextTick(() => {
+        const panel = this.$refs.errorTip;
+        if (!panel || !this.errorPopover.open) return;
+        const width = panel.offsetWidth;
+        const height = panel.offsetHeight;
+        const left = Math.max(8, Math.min(rect.left, innerWidth - width - 8));
+        const above = rect.top >= height + 16;
+        const top = above ? rect.top - height - 8 : Math.min(rect.bottom + 8, innerHeight - height - 8);
+        this.errorPopover.style = `left:${left}px;top:${Math.max(8, top)}px`;
+      });
+    },
+    hideErrorTip() {
+      this.errorPopover.open = false;
+    },
     duration(log) {
       if (log.detail.status !== "running") return log.detail.duration_ms;
       if (typeof log.elapsed_ms === "number") {

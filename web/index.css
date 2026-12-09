@@ -2103,6 +2103,32 @@ button.nav-item {
   min-width: 360px;
 }
 
+.logs-status-icon {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.logs-status-icon.is-error-tip {
+  cursor: help;
+}
+
+.logs-error-popover {
+  position: fixed;
+  z-index: 60;
+  max-width: 360px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-inverse);
+  color: var(--color-text-inverse);
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-shadow: var(--shadow-popover);
+  pointer-events: none;
+}
+
 .logs-duration {
   flex: none;
   text-align: right;

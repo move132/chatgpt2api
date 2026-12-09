@@ -1269,7 +1269,18 @@
                     <td class="logs-progress">
                       <div class="vstack vstack-xs">
                         <div class="row">
-                          <ui-icon class="icon-sm" :class="status(log).tone + (log.detail.status === 'running' ? ' spin' : '')" :name="status(log).icon"></ui-icon>
+                          <span
+                            class="logs-status-icon"
+                            :class="{ 'is-error-tip': errorTip(log) }"
+                            :tabindex="errorTip(log) ? 0 : null"
+                            :aria-label="errorTip(log) || null"
+                            @mouseenter="showErrorTip(log, $el)"
+                            @mouseleave="hideErrorTip()"
+                            @focus="showErrorTip(log, $el)"
+                            @blur="hideErrorTip()"
+                          >
+                            <ui-icon class="icon-sm" :class="status(log).tone + (log.detail.status === 'running' ? ' spin' : '')" :name="status(log).icon"></ui-icon>
+                          </span>
                           <span class="grow truncate" :title="log.detail.stage" x-text="log.detail.stage"></span>
                           <span class="logs-duration num text-muted" x-text="$duration(duration(log))"></span>
                           <span class="badge badge-sm badge-soft" :class="status(log).badge" x-text="status(log).label"></span>
@@ -1303,6 +1314,16 @@
           <ui-pager x-show="total > 10" :page="page" :size="size" :total="total" @change="go($event.detail.page, $event.detail.size)"></ui-pager>
         </section>
       </div>
+
+      <div
+        class="logs-error-popover"
+        role="tooltip"
+        x-ref="errorTip"
+        x-show="errorPopover.open"
+        x-text="errorPopover.text"
+        :style="errorPopover.style"
+        @scroll.window.capture="errorPopover.open && hideErrorTip()"
+      ></div>
 
       <dialog class="modal" x-effect="detail ? $el.showModal() : $el.close()" @close="detail = null">
         <div class="modal-box logs-modal">
