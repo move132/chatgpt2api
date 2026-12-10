@@ -10,7 +10,7 @@ import (
 	"github.com/basketikun/chatgpt2api/internal/repository"
 )
 
-const maxActiveTasks = 10
+const maxActiveTasks = 50
 
 var ErrTooManyTasks = errors.New("进行中的任务太多了，请等一部分完成后再提交")
 

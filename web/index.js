@@ -549,6 +549,9 @@ Alpine.data("overview", () => {
 /* ---------- 页面：chat ---------- */
 const progressLabels = { getting_account: "确认可用账号", uploading: "上传图片", bootstrapping: "预热首页", getting_token: "获取凭证", preparing_conversation: "准备会话", starting_generation: "启动生成", generating: "生成中", receiving_image: "接收图片" };
 const ratios = [["1:1", 1024, 1024, "square"], ["2:3", 1024, 1536, "rectangle-vertical"], ["3:2", 1536, 1024, "rectangle-horizontal"], ["3:4", 1024, 1365, "rectangle-vertical"], ["4:3", 1365, 1024, "rectangle-horizontal"], ["9:16", 1088, 1920, "rectangle-vertical"], ["16:9", 1920, 1088, "rectangle-horizontal"], ["auto", 1024, 1024, "image"]];
+const maxImageCount = 50;
+const countPresets = [1, 2, 4, 8];
+const clampCount = (value) => Math.min(maxImageCount, Math.max(1, Math.trunc(Number(value)) || 1));
 const running = (part) => part.status === "queued" || part.status === "running";
 const imagePart = (task, index, total, ratio) => ({ type: "image_task", task_id: String(task.id), index, total, ratio, status: task.status, progress: task.progress, elapsed_seconds: task.elapsed_seconds, duration_ms: task.duration_ms, url: task.results[0]?.url, error: task.error });
 const userContent = (text, images) => images.length ? [...(text ? [{ type: "text", text }] : []), ...images.map((image) => ({ type: "image_url", image_url: { url: image.url } }))] : text;
@@ -584,6 +587,8 @@ Alpine.data("chat", () => {
     ],
     formats: [["mp3", "MP3"], ["opus", "Opus"], ["aac", "AAC"], ["flac", "FLAC"], ["wav", "WAV"]],
     ratios,
+    maxImageCount,
+    countPresets,
     progressLabels,
     mode: "chat",
     type: "chat",
@@ -870,7 +875,8 @@ Alpine.data("chat", () => {
     },
 
     async runImageTurn(prompt, model, settings, refs) {
-      const turn = { prompt, model, settings: { ...settings }, references: refs.map(({ id, name, url }) => ({ id, name, url })) };
+      const normalized = { ...settings, count: clampCount(settings.count) };
+      const turn = { prompt, model, settings: normalized, references: refs.map(({ id, name, url }) => ({ id, name, url })) };
       const extra = { image_settings: turn.settings };
       this.loading = true;
       this.error = "";
@@ -880,10 +886,10 @@ Alpine.data("chat", () => {
         ({ id, messages: base } = await this.begin("image", model, prompt, userContent(prompt, refs), extra));
         this.input = "";
         this.images = [];
-        const first = await this.submitImage(prompt, model, settings, refs);
-        const tasks = [first, ...await Promise.all(Array.from({ length: settings.count - 1 }, () => this.submitImage(prompt, model, settings, refs, first.history_id || first.id, first.turn_id || first.id)))];
+        const first = await this.submitImage(prompt, model, normalized, refs);
+        const tasks = [first, ...await Promise.all(Array.from({ length: normalized.count - 1 }, () => this.submitImage(prompt, model, normalized, refs, first.history_id || first.id, first.turn_id || first.id)))];
         const ids = tasks.map((task) => String(task.id));
-        parts = tasks.map((task, index) => imagePart(task, index + 1, tasks.length, settings.ratio));
+        parts = tasks.map((task, index) => imagePart(task, index + 1, tasks.length, normalized.ratio));
         await this.save(id, { messages: [...base, assistant(parts)], extra: { ...extra, image_task_ids: ids } });
         await this.poll(id);
       } catch (error) {
@@ -950,7 +956,7 @@ Alpine.data("chat", () => {
         this.images = await Promise.all(turn.references.map((ref) => fromUrl(ref.url, ref.name)));
         this.input = turn.prompt;
         this.model = turn.model;
-        this.settings = { ...turn.settings };
+        this.settings = { ...turn.settings, count: clampCount(turn.settings.count) };
       } catch (error) {
         this.error = error.message;
       }
@@ -962,11 +968,34 @@ Alpine.data("chat", () => {
         this.images.push(await fromUrl(url, name));
         if (turn) {
           this.model = turn.model;
-          this.settings = { ...turn.settings };
+          this.settings = { ...turn.settings, count: clampCount(turn.settings.count) };
         }
       } catch (error) {
         this.error = error.message;
       }
+    },
+
+    setCount(count) {
+      this.settings.count = clampCount(count);
+    },
+
+    inputCount(event) {
+      const raw = event.target.value.trim();
+      if (!raw) return;
+      const parsed = Math.trunc(Number(raw));
+      if (!Number.isFinite(parsed)) return;
+      if (parsed > maxImageCount) {
+        this.settings.count = maxImageCount;
+        event.target.value = String(maxImageCount);
+      } else if (parsed >= 1) {
+        this.settings.count = parsed;
+      }
+    },
+
+    commitCount(event) {
+      const next = clampCount(event.target.value);
+      this.settings.count = next;
+      event.target.value = String(next);
     },
 
     setRatio(ratio) {

@@ -1231,10 +1231,26 @@ ui-pager {
 .lightbox {
   position: fixed;
   inset: 0;
-  z-index: 90;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: var(--color-scrim);
+  color: inherit;
+  outline: none;
+  overflow: hidden;
+}
+
+.lightbox[open] {
   display: grid;
   place-items: center;
-  background: var(--color-scrim);
+}
+
+.lightbox::backdrop {
+  background: transparent;
 }
 
 .lightbox img {
@@ -1874,6 +1890,15 @@ ui-model {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
+}
+
+.chat-count-input {
+  width: calc(var(--space-12) * 2);
+  flex: none;
+}
+
+.chat-count-input input {
+  min-width: 0;
 }
 
 .chat-ratio-active {
