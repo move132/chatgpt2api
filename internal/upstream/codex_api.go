@@ -113,7 +113,8 @@ func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
 		}
 		eventType, _ := event["type"].(string)
 		if strings.Contains(eventType, "error") {
-			return nil, newCodexImageError(messageString(event), isPolicyCode(eventType))
+			reason, policy := codexReadableError(event)
+			return nil, newCodexImageError(firstNonEmpty(reason, eventType), policy || isPolicyCode(eventType))
 		}
 		switch eventType {
 		case "response.output_text.delta":
@@ -125,7 +126,8 @@ func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
 			if err := codexItemError(item, event); err != nil {
 				return nil, err
 			}
-			return nil, newCodexImageError(messageString(event), false)
+			reason, policy := codexReadableError(event)
+			return nil, newCodexImageError(firstNonEmpty(reason, "image generation call failed"), policy)
 		case "response.output_item.done":
 			item, _ := event["item"].(map[string]any)
 			if data, ok := decodeCodexImageItem(item); ok {
@@ -204,16 +206,51 @@ func codexItemError(item map[string]any, fallback map[string]any) *ImageGenerati
 		status, _ := item["status"].(string)
 		status = strings.ToLower(strings.TrimSpace(status))
 		if (kind == "image_generation_call" || kind == "image_generation") && (status == "failed" || status == "cancelled" || status == "incomplete") {
-			reason := firstNonEmpty(messageString(item), "image generation call "+status)
-			return newCodexImageError(reason, isPolicyCode(reason))
+			reason, policy := codexReadableError(item)
+			reason = firstNonEmpty(reason, "image generation call "+status)
+			return newCodexImageError(reason, policy || isPolicyCode(reason))
 		}
 	}
 	if fallback != nil {
-		if errText, policy := extractErrorValue(fallback["error"]); errText != "" {
-			return newCodexImageError(errText, policy)
+		if reason, policy := codexReadableError(fallback); reason != "" {
+			return newCodexImageError(reason, policy)
 		}
 	}
 	return nil
+}
+
+func codexReadableError(value map[string]any) (string, bool) {
+	if value == nil {
+		return "", false
+	}
+	if errText, policy := extractErrorValue(value["error"]); errText != "" {
+		return errText, policy
+	}
+	code, _ := value["code"].(string)
+	policy := isPolicyCode(code)
+	for _, key := range []string{"message", "detail"} {
+		if text, ok := value[key].(string); ok && strings.TrimSpace(text) != "" {
+			trimmed := strings.TrimSpace(text)
+			return trimmed, policy || IsContentPolicyMessage(trimmed)
+		}
+	}
+	for _, nestedKey := range []string{"incomplete_details", "status_details"} {
+		if details, ok := value[nestedKey].(map[string]any); ok {
+			if errText, nestedPolicy := extractErrorValue(details["error"]); errText != "" {
+				return errText, policy || nestedPolicy
+			}
+			for _, key := range []string{"message", "reason"} {
+				if text, ok := details[key].(string); ok && strings.TrimSpace(text) != "" {
+					trimmed := strings.TrimSpace(text)
+					return trimmed, policy || isPolicyCode(trimmed) || IsContentPolicyMessage(trimmed)
+				}
+			}
+		}
+	}
+	if strings.TrimSpace(code) != "" {
+		return strings.TrimSpace(code), policy
+	}
+	return "", policy
 }
 
 func codexMessageItemText(item map[string]any) string {

@@ -143,6 +143,56 @@ func (u *OpenAIBackendAPI) StartConversation(ctx context.Context, messages []map
 	return u.startConversation(ctx, messages, model, effort, hints, search, requireText, delta, created)
 }
 
+type ImageStreamResult struct {
+	ConversationID string
+	ImageIDs       []string
+	Text           string
+	ToolInvoked    bool
+}
+
+// StartImageConversation 发起生图对话流并返回流内捕获的会话 ID、已生成图片 ID、文本及工具调用标记。
+func (u *OpenAIBackendAPI) StartImageConversation(ctx context.Context, messages []map[string]any, model string) (ImageStreamResult, error) {
+	state, err := u.startConversationState(ctx, messages, model, "", []string{"picture_v2"}, false, false, nil, nil)
+	return ImageStreamResult{
+		ConversationID: state.ConversationID,
+		ImageIDs:       state.ImageIDs,
+		Text:           state.Text,
+		ToolInvoked:    state.ToolInvoked,
+	}, err
+}
+
+// ResolveImageIDs 根据生图 SSE 流结果与会话详情解析最终图片 ID，兼顾快速失败与落盘延迟容错。
+func (u *OpenAIBackendAPI) ResolveImageIDs(ctx context.Context, stream ImageStreamResult, onPollStart func()) ([]string, error) {
+	if len(stream.ImageIDs) > 0 {
+		return stream.ImageIDs, nil
+	}
+	streamText := strings.TrimSpace(stream.Text)
+	if strings.TrimSpace(stream.ConversationID) == "" {
+		return nil, newUpstreamImageError(firstNonEmpty(streamText, "ChatGPT 未返回有效会话 ID"), false)
+	}
+	detail, err := u.Conversation(ctx, stream.ConversationID)
+	if err != nil {
+		return nil, err
+	}
+	ids, pending, err := inspectImageConversationState(detail, stream.ToolInvoked)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) > 0 {
+		return ids, nil
+	}
+	if IsContentPolicyMessage(streamText) {
+		return nil, newUpstreamImageError(streamText, true)
+	}
+	if !pending {
+		return nil, newUpstreamImageError(firstNonEmpty(streamText, "ChatGPT 未生成图片"), false)
+	}
+	if onPollStart != nil {
+		onPollStart()
+	}
+	return u.PollImages(ctx, stream.ConversationID)
+}
+
 // startConversation posts a new turn. Pass requireText=false for flows that only
 // need the conversation id — the model may complete the turn without streaming
 // plain assistant text, for example when it reports file paths instead.
@@ -154,17 +204,22 @@ func (u *OpenAIBackendAPI) startConversation(ctx context.Context, messages []map
 // startConversationWithMessage also returns the assistant message id, letting
 // callers address that message without fetching the conversation again.
 func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, messages []map[string]any, model string, effort string, hints []string, search bool, requireText bool, delta func(string) error, created func(string) error) (string, string, error) {
+	state, err := u.startConversationState(ctx, messages, model, effort, hints, search, requireText, delta, created)
+	return state.ConversationID, state.MessageID, err
+}
+
+func (u *OpenAIBackendAPI) startConversationState(ctx context.Context, messages []map[string]any, model string, effort string, hints []string, search bool, requireText bool, delta func(string) error, created func(string) error) (conversationSSEResult, error) {
 	if err := u.bootstrap(ctx); err != nil {
-		return "", "", err
+		return conversationSSEResult{}, err
 	}
 	if err := u.chatRequirements(ctx); err != nil {
-		return "", "", err
+		return conversationSSEResult{}, err
 	}
 	converted := make([]map[string]any, 0, len(messages))
 	for _, message := range messages {
 		item, err := u.convertMessage(ctx, message)
 		if err != nil {
-			return "", "", err
+			return conversationSSEResult{}, err
 		}
 		converted = append(converted, item)
 	}
@@ -177,7 +232,7 @@ func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, mes
 	mimeTypes, uploadIDs := conversationAttachments(converted)
 	conduit, err := u.prepareConversation(ctx, model, hints, mimeTypes, uploadIDs, traceID)
 	if err != nil {
-		return "", "", err
+		return conversationSSEResult{}, err
 	}
 	headers := map[string]string{"Accept": "text/event-stream", "X-OAI-Turn-Trace-Id": traceID, "X-OAI-MCP-Form-Version": "2"}
 	if conduit != "" {
@@ -185,10 +240,10 @@ func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, mes
 	}
 	response, err := u.request(ctx, http.MethodPost, "/backend-api/f/conversation", payload, headers)
 	if err != nil {
-		return "", "", err
+		return conversationSSEResult{}, err
 	}
 	defer response.Body.Close()
-	return readConversationSSEWithMessage(response.Body, delta, requireText, created)
+	return readConversationSSEState(response.Body, delta, requireText, created)
 }
 
 // prepareConversation 在发起对话前换取 conduit token。
@@ -306,16 +361,6 @@ func (u *OpenAIBackendAPI) PollImages(ctx context.Context, conversationID string
 func (u *OpenAIBackendAPI) PollImagesFor(ctx context.Context, conversationID string, timeout time.Duration) ([]string, error) {
 	if strings.TrimSpace(conversationID) == "" {
 		return nil, newUpstreamImageError("ChatGPT 未返回有效会话 ID", false)
-	}
-	if timeout <= 0 {
-		ids, _, err := u.InspectImageConversation(ctx, conversationID)
-		if err != nil {
-			return nil, err
-		}
-		if len(ids) > 0 {
-			return ids, nil
-		}
-		return nil, errors.New("ChatGPT 生图超时")
 	}
 	deadline := time.Now().Add(timeout)
 	interval := time.Duration(u.options.ImagePollIntervalSeconds * float64(time.Second))
@@ -465,38 +510,16 @@ func (u *OpenAIBackendAPI) GenerateImage(ctx context.Context, prompt string, mod
 	for _, data := range images {
 		content = append(content, map[string]any{"type": "image", "data": data, "mime": "image/png"})
 	}
-	assistantText := strings.Builder{}
-	conversationID, err := u.StartConversation(ctx, []map[string]any{{"role": "user", "content": content}}, model, "", []string{"picture_v2"}, false, func(value string) error {
-		assistantText.WriteString(value)
-		return nil
-	})
+	stream, err := u.StartImageConversation(ctx, []map[string]any{{"role": "user", "content": content}}, model)
 	if err != nil {
-		return nil, conversationID, err
+		return nil, stream.ConversationID, err
 	}
-	if strings.TrimSpace(conversationID) == "" {
-		return nil, "", newUpstreamImageError(firstNonEmpty(assistantText.String(), "ChatGPT 未返回有效会话 ID"), false)
-	}
-	if IsContentPolicyMessage(assistantText.String()) {
-		ids, err := u.ImageIDs(ctx, conversationID)
-		if err == nil && len(ids) == 0 {
-			return nil, conversationID, newUpstreamImageError(assistantText.String(), true)
-		}
-	}
-	ids, pending, err := u.InspectImageConversation(ctx, conversationID)
+	ids, err := u.ResolveImageIDs(ctx, stream, nil)
 	if err != nil {
-		return nil, conversationID, err
+		return nil, stream.ConversationID, err
 	}
-	if len(ids) == 0 {
-		if !pending {
-			return nil, conversationID, newUpstreamImageError(firstNonEmpty(assistantText.String(), "ChatGPT 未生成图片"), false)
-		}
-		ids, err = u.PollImages(ctx, conversationID)
-		if err != nil {
-			return nil, conversationID, err
-		}
-	}
-	data, err := u.Download(ctx, conversationID, ids[0])
-	return data, conversationID, err
+	data, err := u.Download(ctx, stream.ConversationID, ids[0])
+	return data, stream.ConversationID, err
 }
 
 func (u *OpenAIBackendAPI) chatRequirements(ctx context.Context) error {
@@ -857,6 +880,10 @@ func conversationModerationBlocked(detail map[string]any) (bool, string) {
 // 3. 仍在流式处理或存在异步生图挂起 -> 返回 pending=true 继续轮询；
 // 4. 本轮已彻底结束且无任何异步挂起与图片 -> 返回 *ImageGenerationError 立即中断轮询。
 func inspectImageConversation(detail map[string]any) ([]string, bool, error) {
+	return inspectImageConversationState(detail, false)
+}
+
+func inspectImageConversationState(detail map[string]any, expectToolPersisted bool) ([]string, bool, error) {
 	ids := generatedImageIDs(detail)
 	if len(ids) > 0 {
 		return ids, false, nil
@@ -894,8 +921,12 @@ func inspectImageConversation(detail map[string]any) ([]string, bool, error) {
 	lastToolText := ""
 	hasFinishedFinal := false
 	hasFinishedSyncTool := false
+	sawToolTrace := false
 
 	for _, msg := range replies {
+		if messageInvokesImageTool(msg) {
+			sawToolTrace = true
+		}
 		if msgErr := structuredMessageError(msg); msgErr != nil {
 			return nil, false, msgErr
 		}
@@ -906,6 +937,9 @@ func inspectImageConversation(detail map[string]any) ([]string, bool, error) {
 		}
 		status, _ := msg["status"].(string)
 		status = strings.ToLower(strings.TrimSpace(status))
+		if status != "in_progress" && isImageFailureMessage(text) {
+			return nil, false, newUpstreamImageError(text, false)
+		}
 		if status == "in_progress" {
 			hasInProgress = true
 		}
@@ -958,6 +992,9 @@ func inspectImageConversation(detail map[string]any) ([]string, bool, error) {
 		return nil, false, newUpstreamImageError(firstNonEmpty(lastFinalText, lastToolText, "ChatGPT 图片工具未返回图片"), false)
 	}
 	if hasFinishedFinal {
+		if expectToolPersisted && !sawToolTrace {
+			return nil, true, nil
+		}
 		return nil, false, newUpstreamImageError(firstNonEmpty(lastFinalText, "ChatGPT 未生成图片"), false)
 	}
 	return nil, true, nil

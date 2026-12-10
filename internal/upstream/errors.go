@@ -50,36 +50,24 @@ var contentPolicyKeywords = []string{
 	"审核限制",
 	"安全准则",
 	"社区准则",
-	"违反了",
-	"可能违反",
-	"不符合我们的",
-	"无法生成该",
-	"无法生成这",
-	"无法生成此",
-	"不能生成该",
-	"不能生成这",
-	"不能生成此",
-	"无法为您生成",
-	"不能为您生成",
-	"我无法生成",
-	"我不能生成",
+	"安全护栏",
+	"安全系统",
+	"违规内容",
+	"违反了我们的",
+	"违反我们的",
+	"违反了有关",
+	"违反有关",
+	"违反了关于",
+	"可能违反了关于",
+	"不符合我们的政策",
+	"不符合我们的安全",
+	"不符合我们的使用",
 	"抱歉，我不能",
-	"抱歉，我无法",
-	"非常抱歉，我无法",
+	"抱歉，我无法协助",
 	"非常抱歉，我不能",
-	"很抱歉，我无法",
 	"很抱歉，我不能",
 	"无法协助",
 	"不能协助",
-	"无法提供该",
-	"不能提供该",
-	"无法完成该",
-	"不能完成该",
-	"无法处理该",
-	"不能处理该",
-	"敏感内容",
-	"不当内容",
-	"违规内容",
 	"content policy",
 	"content_policy",
 	"safety policy",
@@ -97,23 +85,39 @@ var contentPolicyKeywords = []string{
 	"violate our",
 	"against our policies",
 	"did not follow our",
-	"i can't generate",
-	"i cannot generate",
-	"can't create images",
-	"cannot create images",
-	"unable to generate",
-	"i'm unable to create",
 	"i can't assist",
 	"i cannot assist",
 	"i can't help with that",
 	"i cannot help with that",
-	"unable to assist",
-	"not able to generate",
-	"not able to create",
 	"not able to help with that",
 	"i'm sorry, but i can't",
 	"sorry, i can't",
 	"sorry, i cannot",
+}
+
+var imageFailureKeywords = []string{
+	"生成失败",
+	"生成出错",
+	"生成图片失败",
+	"生成图片时出",
+	"出了点问题",
+	"出现错误",
+	"发生错误",
+	"暂时无法生成",
+	"无法生成图片",
+	"error:",
+	"error generating",
+	"error creating",
+	"failed to generate",
+	"failed to create",
+	"generation failed",
+	"image generation error",
+	"something went wrong",
+	"unable to generate",
+	"unable to create",
+	"internal error",
+	"backend unavailable",
+	"timed out",
 }
 
 // IsContentPolicyMessage 判断上游返回的错误或助手/工具文本是否属于内容防护限制。
@@ -125,6 +129,21 @@ func IsContentPolicyMessage(text string) bool {
 	}
 	lower := strings.ToLower(trimmed)
 	for _, keyword := range contentPolicyKeywords {
+		if strings.Contains(lower, keyword) {
+			return true
+		}
+	}
+	return false
+}
+
+// isImageFailureMessage 判断会话中已落盘的助手/工具文本是否属于明确的非策略类生图失败提示。
+func isImageFailureMessage(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || isToolCallParamsJSON(trimmed) {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, keyword := range imageFailureKeywords {
 		if strings.Contains(lower, keyword) {
 			return true
 		}

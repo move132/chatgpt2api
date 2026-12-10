@@ -200,4 +200,35 @@ func TestReadConversationSSEStructuredMessageErrorAndToolJSONFilter(t *testing.T
 			t.Fatalf("unexpected replayed history %q", output.String())
 		}
 	})
+
+	t.Run("history_without_input_message_not_replayed_on_require_text", func(t *testing.T) {
+		stream := strings.Join([]string{
+			`data: {"v":{"message":{"id":"old","author":{"role":"assistant"},"status":"finished_successfully","end_turn":true,"content":{"parts":["old answer"]}}}}`,
+			`data: [DONE]`,
+			"",
+		}, "\n")
+		var output strings.Builder
+		_, err := readConversationSSE(strings.NewReader(stream), func(v string) error {
+			output.WriteString(v)
+			return nil
+		})
+		if err == nil || output.Len() != 0 {
+			t.Fatalf("expected error without replaying history, got err=%v output=%q", err, output.String())
+		}
+	})
+
+	t.Run("extracts_stream_image_ids_and_tool_invoked", func(t *testing.T) {
+		stream := strings.Join([]string{
+			`data: {"v":{"conversation_id":"conv_img","message":{"id":"t1","author":{"role":"tool","name":"t2uay3k.sj1i4kz"},"content":{"content_type":"multimodal_text","parts":[{"content_type":"image_asset_pointer","asset_pointer":"sediment://file_000000001234567890abcdef12345678","metadata":{"generation":{"gen_id":"g1"}}}]}}}}`,
+			`data: [DONE]`,
+			"",
+		}, "\n")
+		state, err := readConversationSSEState(strings.NewReader(stream), nil, false)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !state.ToolInvoked || len(state.ImageIDs) != 1 || state.ImageIDs[0] != "file_000000001234567890abcdef12345678" {
+			t.Fatalf("unexpected stream state: %+v", state)
+		}
+	})
 }

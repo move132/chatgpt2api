@@ -112,25 +112,38 @@ func readConversationSSEWithTextRequirement(reader io.Reader, delta func(string)
 	return conversationID, err
 }
 
+type conversationSSEResult struct {
+	ConversationID string
+	MessageID      string
+	Text           string
+	ImageIDs       []string
+	ToolInvoked    bool
+}
+
 // readConversationSSEWithMessage also returns the assistant message id seen on
 // the stream, so callers that need to address that message afterwards (speech
 // synthesis) can skip a second round trip to fetch the conversation.
 func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, requireText bool, createdCallbacks ...func(string) error) (string, string, error) {
+	state, err := readConversationSSEState(reader, delta, requireText, createdCallbacks...)
+	return state.ConversationID, state.MessageID, err
+}
+
+func readConversationSSEState(reader io.Reader, delta func(string) error, requireText bool, createdCallbacks ...func(string) error) (conversationSSEResult, error) {
 	var created func(string) error
 	if len(createdCallbacks) > 0 {
 		created = createdCallbacks[0]
 	}
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
-	conversationID, current, messageID := "", "", ""
+	state := conversationSSEResult{}
+	current := ""
 	completedFallbackText, completedFallbackID := "", ""
 	commentaryPolicyText, moderationMessage := "", ""
 	nonFinalText := ""
-	nonFinalActive := false
-	moderationBlocked, streamHasImage := false, false
+	nonFinalActive, sawUserTurn, moderationBlocked := false, false, false
+	seenImages := map[string]bool{}
 	eventCounts := map[string]int{}
 	channels := map[string]bool{}
-	upstreamError := ""
 	started, createdSent := false, false
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -155,23 +168,23 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 		}
 		eventCounts[eventType]++
 		if id, ok := event["conversation_id"].(string); ok && id != "" {
-			conversationID = id
+			state.ConversationID = id
 		}
 		if nested, ok := event["v"].(map[string]any); ok {
 			if id, ok := nested["conversation_id"].(string); ok && id != "" {
-				conversationID = id
+				state.ConversationID = id
 			}
 		}
-		if !createdSent && conversationID != "" {
+		if !createdSent && state.ConversationID != "" {
 			createdSent = true
 			if created != nil {
-				if err := created(conversationID); err != nil {
-					return conversationID, messageID, err
+				if err := created(state.ConversationID); err != nil {
+					return state, err
 				}
 			}
 		}
 		if streamErr := sseEventError(event, eventType); streamErr != nil {
-			return conversationID, messageID, streamErr
+			return state, streamErr
 		}
 		if blocked, msg := sseModerationBlocked(event, eventType); blocked {
 			moderationBlocked = true
@@ -179,17 +192,29 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 				moderationMessage = msg
 			}
 		}
+		if eventType == "server_ste_metadata" {
+			if meta, ok := event["metadata"].(map[string]any); ok && meta["tool_invoked"] == true {
+				state.ToolInvoked = true
+			}
+		}
 		if rawMessage := eventMessage(event); rawMessage != nil {
 			role := messageRole(rawMessage)
 			if role == "user" || eventType == "input_message" {
+				sawUserTurn = true
 				completedFallbackText, completedFallbackID = "", ""
 				nonFinalActive, nonFinalText = false, ""
 			} else if role == "assistant" || role == "tool" {
-				if messageHasGeneratedImage(rawMessage) {
-					streamHasImage = true
+				for _, fileID := range messageGeneratedImageIDs(rawMessage) {
+					if !seenImages[fileID] {
+						seenImages[fileID] = true
+						state.ImageIDs = append(state.ImageIDs, fileID)
+					}
+				}
+				if messageInvokesImageTool(rawMessage) {
+					state.ToolInvoked = true
 				}
 				if msgErr := structuredMessageError(rawMessage); msgErr != nil {
-					return conversationID, messageID, msgErr
+					return state, msgErr
 				}
 				if !requireText && assistantMessage(event) == nil {
 					nonFinalActive = true
@@ -202,10 +227,14 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 				}
 			}
 		} else if eventType == "input_message" {
+			sawUserTurn = true
 			completedFallbackText, completedFallbackID = "", ""
 			nonFinalActive, nonFinalText = false, ""
 		} else if !requireText && nonFinalActive {
 			nonFinalText = applyConversationTextPatch(event, nonFinalText)
+			if isToolCallParamsJSON(nonFinalText) {
+				state.ToolInvoked = true
+			}
 			if notice := strings.TrimSpace(nonFinalText); IsContentPolicyMessage(notice) {
 				commentaryPolicyText = notice
 			}
@@ -217,19 +246,21 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 			id, _ := message["id"].(string)
 			status, _ := message["status"].(string)
 			if !started && (message["end_turn"] == true || strings.HasPrefix(status, "finished")) {
-				if candidate := messageText(message); candidate != "" {
-					completedFallbackText = candidate
-					completedFallbackID = id
+				if !requireText || sawUserTurn {
+					if candidate := messageText(message); candidate != "" {
+						completedFallbackText = candidate
+						completedFallbackID = id
+					}
 				}
 				continue
 			}
-			if messageID != "" && id != "" && id != messageID {
+			if state.MessageID != "" && id != "" && id != state.MessageID {
 				continue
 			}
 			started = true
 			completedFallbackText, completedFallbackID = "", ""
-			if messageID == "" {
-				messageID = id
+			if state.MessageID == "" {
+				state.MessageID = id
 			}
 			if value := messageText(message); value != "" {
 				text = value
@@ -247,39 +278,55 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 			next = strings.TrimPrefix(text, current)
 		}
 		current = text
+		if isToolCallParamsJSON(current) {
+			state.ToolInvoked = true
+		}
 		if next != "" && delta != nil {
 			if err := delta(next); err != nil {
-				return conversationID, messageID, err
+				state.Text = current
+				return state, err
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return conversationID, messageID, err
+		state.Text = current
+		return state, err
 	}
 	if !started && current == "" && completedFallbackText != "" {
 		current = completedFallbackText
-		if messageID == "" {
-			messageID = completedFallbackID
+		if state.MessageID == "" {
+			state.MessageID = completedFallbackID
 		}
 		if delta != nil {
 			if err := delta(current); err != nil {
-				return conversationID, messageID, err
+				state.Text = current
+				return state, err
 			}
 		}
 	}
 	if moderationBlocked {
-		reason := firstNonEmpty(current, commentaryPolicyText, moderationMessage, "Image generation was rejected by upstream content policy")
-		return conversationID, messageID, newUpstreamImageError(reason, true)
+		defaultReason := "Request was rejected by upstream content policy"
+		if !requireText {
+			defaultReason = "Image generation was rejected by upstream content policy"
+		}
+		reason := firstNonEmpty(current, commentaryPolicyText, moderationMessage, defaultReason)
+		state.Text = reason
+		return state, newUpstreamImageError(reason, true)
 	}
-	if !requireText && !streamHasImage && current == "" && commentaryPolicyText != "" && delta != nil {
-		if err := delta(commentaryPolicyText); err != nil {
-			return conversationID, messageID, err
+	if !requireText && len(state.ImageIDs) == 0 && current == "" && commentaryPolicyText != "" {
+		current = commentaryPolicyText
+		if delta != nil {
+			if err := delta(commentaryPolicyText); err != nil {
+				state.Text = current
+				return state, err
+			}
 		}
 	}
+	state.Text = current
 	if current == "" && requireText {
-		return conversationID, messageID, fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))
+		return state, fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v", defaultConversationID(state.ConversationID), eventCounts, channels)
 	}
-	return conversationID, messageID, nil
+	return state, nil
 }
 
 func imageMetadata(data []byte) (int, int, string, error) {
@@ -296,13 +343,6 @@ func imageMetadata(data []byte) (int, int, string, error) {
 func defaultConversationID(value string) string {
 	if value == "" {
 		return "unknown"
-	}
-	return value
-}
-
-func defaultUpstreamError(value string) string {
-	if value == "" {
-		return "none"
 	}
 	return value
 }
@@ -459,7 +499,18 @@ func isImageToolMessage(message map[string]any) bool {
 	author, _ := message["author"].(map[string]any)
 	metadata, _ := message["metadata"].(map[string]any)
 	name, _ := author["name"].(string)
-	return author["role"] == "tool" || metadata["image_gen_async"] == true || strings.HasPrefix(name, "t2uay3k") || name == "image_gen"
+	return author["role"] == "tool" || metadata["image_gen_async"] == true || metadata["async_task_type"] == "image_gen" || strings.HasPrefix(name, "t2uay3k") || name == "image_gen"
+}
+
+func messageInvokesImageTool(message map[string]any) bool {
+	if isImageToolMessage(message) {
+		return true
+	}
+	recipient, _ := message["recipient"].(string)
+	if recipient == "image_gen" || strings.HasPrefix(recipient, "t2uay3k") || strings.Contains(recipient, "image_gen") {
+		return true
+	}
+	return isToolCallParamsJSON(messageText(message))
 }
 
 func messageGeneratedImageIDs(message map[string]any) []string {
@@ -485,10 +536,6 @@ func messageGeneratedImageIDs(message map[string]any) []string {
 		}
 	}
 	return result
-}
-
-func messageHasGeneratedImage(message map[string]any) bool {
-	return len(messageGeneratedImageIDs(message)) > 0
 }
 
 func structuredMessageError(message map[string]any) *ImageGenerationError {

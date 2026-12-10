@@ -293,6 +293,19 @@ func TestInspectImageConversationCases(t *testing.T) {
 			t.Fatalf("expected non-pending failure, got pending=%v err=%v", pending, err)
 		}
 	})
+
+	t.Run("async_non_policy_error_aborts_instead_of_hanging", func(t *testing.T) {
+		detail := map[string]any{"messages": []any{
+			map[string]any{"author": map[string]any{"role": "user"}, "content": map[string]any{"parts": []any{"画一片大海"}}},
+			map[string]any{"author": map[string]any{"role": "tool", "name": "t2uay3k.sj1i4kz"}, "metadata": map[string]any{"image_gen_async": true}, "status": "finished_successfully", "content": map[string]any{"parts": []any{"Async generation started"}}},
+			map[string]any{"author": map[string]any{"role": "assistant"}, "channel": "final", "status": "finished_successfully", "end_turn": true, "content": map[string]any{"parts": []any{"抱歉，生成图片时出了点问题，请稍后重试。"}}},
+		}}
+		_, pending, err := inspectImageConversation(detail)
+		var genErr *ImageGenerationError
+		if pending || !errors.As(err, &genErr) || genErr.PolicyViolation {
+			t.Fatalf("expected immediate non-policy failure, got pending=%v err=%v", pending, err)
+		}
+	})
 }
 
 type mockTLSClient struct {
@@ -394,6 +407,88 @@ func TestCodexReadImageAbortsImmediatelyOnFailures(t *testing.T) {
 		var genErr *ImageGenerationError
 		if !errors.As(err, &genErr) || !genErr.PolicyViolation {
 			t.Fatalf("expected policy violation on completed refusal message, got %v", err)
+		}
+	})
+
+	t.Run("output_item_failed_without_error_field_does_not_leak_json", func(t *testing.T) {
+		stream := `data: {"type":"response.output_item.done","item":{"id":"ig_internal_1","type":"image_generation_call","status":"failed","result":null}}` + "\n"
+		_, err := api.ReadImage(&panicAfterReader{reader: strings.NewReader(stream)})
+		var genErr *ImageGenerationError
+		if !errors.As(err, &genErr) || genErr.PolicyViolation {
+			t.Fatalf("expected non-policy ImageGenerationError, got %v", err)
+		}
+		if strings.Contains(genErr.Error(), "ig_internal_1") || strings.Contains(genErr.Error(), "{") {
+			t.Fatalf("error message leaked raw JSON item: %q", genErr.Error())
+		}
+	})
+
+	t.Run("top_level_error_event_recognizes_policy_code", func(t *testing.T) {
+		stream := `data: {"type":"error","code":"moderation_blocked","message":"Request blocked"}` + "\n"
+		_, err := api.ReadImage(&panicAfterReader{reader: strings.NewReader(stream)})
+		var genErr *ImageGenerationError
+		if !errors.As(err, &genErr) || !genErr.PolicyViolation {
+			t.Fatalf("expected PolicyViolation=true from error code, got %v", err)
+		}
+	})
+}
+
+func TestResolveImageIDsUsesStreamIDsAndToleratesPersistenceLag(t *testing.T) {
+	t.Run("uses_stream_image_ids_without_extra_request", func(t *testing.T) {
+		var calls atomic.Int32
+		provider := mockClientProvider{do: func(req *fhttp.Request) (*fhttp.Response, error) {
+			calls.Add(1)
+			return nil, errors.New("unexpected conversation fetch")
+		}}
+		client := NewOpenAIBackendAPI("token", "", provider, &config.Config{})
+		ids, err := client.ResolveImageIDs(context.Background(), ImageStreamResult{
+			ConversationID: "conv_1",
+			ImageIDs:       []string{"file_00000000112233445566778899aabbcc"},
+			ToolInvoked:    true,
+		}, nil)
+		if err != nil || len(ids) != 1 || ids[0] != "file_00000000112233445566778899aabbcc" {
+			t.Fatalf("ids=%v err=%v", ids, err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 HTTP requests, got %d", calls.Load())
+		}
+	})
+
+	t.Run("tolerates_persistence_lag_when_tool_was_invoked_in_stream", func(t *testing.T) {
+		var calls atomic.Int32
+		provider := mockClientProvider{do: func(req *fhttp.Request) (*fhttp.Response, error) {
+			count := calls.Add(1)
+			var payload map[string]any
+			if count == 1 {
+				// 模拟 0ms 会话查询时 assistant 结束语已落盘，但 tool 图片消息尚未落盘
+				payload = map[string]any{"messages": []any{
+					map[string]any{"author": map[string]any{"role": "user"}, "content": map[string]any{"parts": []any{"画一只猫"}}},
+					map[string]any{"author": map[string]any{"role": "assistant"}, "channel": "final", "status": "finished_successfully", "end_turn": true, "content": map[string]any{"parts": []any{"这是为您生成的猫咪插画！"}}},
+				}}
+			} else {
+				payload = map[string]any{"messages": []any{
+					map[string]any{"author": map[string]any{"role": "user"}, "content": map[string]any{"parts": []any{"画一只猫"}}},
+					map[string]any{"author": map[string]any{"role": "tool", "name": "t2uay3k.sj1i4kz"}, "status": "finished_successfully", "content": map[string]any{"parts": []any{
+						map[string]any{"content_type": "image_asset_pointer", "asset_pointer": "sediment://file_00000000aabbccddeeff001122334455", "metadata": map[string]any{"generation": map[string]any{"gen_id": "g2"}}},
+					}}},
+					map[string]any{"author": map[string]any{"role": "assistant"}, "channel": "final", "status": "finished_successfully", "end_turn": true, "content": map[string]any{"parts": []any{"这是为您生成的猫咪插画！"}}},
+				}}
+			}
+			raw, _ := json.Marshal(payload)
+			return &fhttp.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(strings.NewReader(string(raw))),
+				Header:     fhttp.Header{"Content-Type": []string{"application/json"}},
+			}, nil
+		}}
+		cfg := &config.Config{Image: config.ImageSettings{PollTimeoutSeconds: 5, PollIntervalSeconds: 0.02, PollInitialWaitSeconds: 0.01}}
+		client := NewOpenAIBackendAPI("token", "", provider, cfg)
+		ids, err := client.ResolveImageIDs(context.Background(), ImageStreamResult{
+			ConversationID: "conv_lag",
+			Text:           "这是为您生成的猫咪插画！",
+			ToolInvoked:    true,
+		}, nil)
+		if err != nil || len(ids) != 1 || ids[0] != "file_00000000aabbccddeeff001122334455" {
+			t.Fatalf("expected lag tolerance to recover image id, got ids=%v err=%v", ids, err)
 		}
 	})
 }

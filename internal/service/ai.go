@@ -273,14 +273,20 @@ func (s *AIService) StoreProtocol(key string, stream bool, value any) {
 
 // generateImage 选一个账号生成一张图；retryable 表示换号重试可能成功（内容违规和没有可用额度不会重试）。
 func (s *AIService) generateImage(ctx context.Context, request ImageRequest, callLog *CallLog, index int) (ImageResult, bool, error) {
-	token, err := s.accounts.ImageToken(ctx, callLog.identity.Routes, callLog.identity.Plans)
+	routes := []string{"web", "codex"}
+	var plans []string
+	if callLog != nil {
+		routes = callLog.identity.Routes
+		plans = callLog.identity.Plans
+	}
+	token, err := s.accounts.ImageToken(ctx, routes, plans)
 	if err != nil {
 		return ImageResult{}, false, newImageError(err)
 	}
 	success := false
 	defer func() { s.accounts.ReleaseImageToken(context.Background(), token, success) }()
 	account, _ := s.accounts.Account(ctx, token)
-	codex := account.IsCodex && slices.Contains(callLog.identity.Routes, "codex")
+	codex := account.IsCodex && slices.Contains(routes, "codex")
 	email := ""
 	if account.Email != nil {
 		email = *account.Email
@@ -310,37 +316,23 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		if settings := imageGenerationSettings(request.Size); settings != nil {
 			message["image_generation_settings"] = settings
 		}
-		policyText := strings.Builder{}
-		conversationID, err = client.StartConversation(ctx, []map[string]any{message}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
-			policyText.WriteString(value)
-			return nil
-		})
+		var stream chatgpt.ImageStreamResult
+		stream, err = client.StartImageConversation(ctx, []map[string]any{message}, s.config.DefaultModel)
+		conversationID = stream.ConversationID
 		if conversationID != "" {
 			callLog.Update(map[string]any{"conversation_id": conversationID})
 		}
 		if err == nil {
-			streamText := strings.TrimSpace(policyText.String())
-			if strings.TrimSpace(conversationID) == "" {
-				err = &chatgpt.ImageGenerationError{Message: defaultString(streamText, "ChatGPT 未返回有效会话 ID"), PolicyViolation: chatgpt.IsContentPolicyMessage(streamText)}
-			} else {
+			if conversationID != "" {
 				callLog.Add("上游对话已结束", map[string]any{"conversation_id": conversationID, "position": index})
-				var ids []string
-				var pending bool
-				ids, pending, err = client.InspectImageConversation(ctx, conversationID)
-				if err == nil && len(ids) == 0 {
-					if chatgpt.IsContentPolicyMessage(streamText) {
-						err = &chatgpt.ImageGenerationError{Message: streamText, PolicyViolation: true}
-					} else if !pending {
-						err = &chatgpt.ImageGenerationError{Message: defaultString(streamText, "ChatGPT 未生成图片"), PolicyViolation: chatgpt.IsContentPolicyMessage(streamText)}
-					} else {
-						callLog.Add("开始轮询上游图片", map[string]any{"conversation_id": conversationID, "position": index})
-						ids, err = client.PollImages(ctx, conversationID)
-					}
-				}
-				if err == nil && len(ids) > 0 {
-					callLog.Add("获取到上游图片", map[string]any{"conversation_id": conversationID, "image_ids": ids, "position": index})
-					data, err = client.Download(ctx, conversationID, ids[0])
-				}
+			}
+			var ids []string
+			ids, err = client.ResolveImageIDs(ctx, stream, func() {
+				callLog.Add("开始轮询上游图片", map[string]any{"conversation_id": conversationID, "position": index})
+			})
+			if err == nil && len(ids) > 0 {
+				callLog.Add("获取到上游图片", map[string]any{"conversation_id": conversationID, "image_ids": ids, "position": index})
+				data, err = client.Download(ctx, conversationID, ids[0])
 			}
 		}
 	}

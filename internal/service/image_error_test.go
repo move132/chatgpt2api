@@ -62,16 +62,22 @@ func TestNewImageErrorRecognizesChineseGuardrailsAndStructuredErrors(t *testing.
 		}
 	}
 
-	upstreamFailure := &chatgpt.ImageGenerationError{
-		Message:         "Codex 图片生成失败: Image backend crashed",
-		PolicyViolation: false,
+	nonPolicyTechnicalFailures := []error{
+		&chatgpt.ImageGenerationError{
+			Message:         "Codex 图片生成失败: Image backend crashed",
+			PolicyViolation: false,
+		},
+		errors.New("Unable to generate image due to an internal error, please try again later."),
+		errors.New("抱歉，由于服务繁忙暂时无法生成该图片，请稍后重试。"),
 	}
-	mapped := newImageError(upstreamFailure)
-	if mapped.Status != http.StatusBadGateway || mapped.Code != "upstream_error" || !imageRetryable(mapped) {
-		t.Fatalf("non-policy generation error mapped incorrectly: status=%d code=%q retryable=%v", mapped.Status, mapped.Code, imageRetryable(mapped))
+	for _, tc := range nonPolicyTechnicalFailures {
+		mapped := newImageError(tc)
+		if mapped.Status != http.StatusBadGateway || mapped.Code != "upstream_error" || !imageRetryable(mapped) {
+			t.Fatalf("technical failure %q misclassified: status=%d code=%q retryable=%v", tc.Error(), mapped.Status, mapped.Code, imageRetryable(mapped))
+		}
 	}
 	var unwrapped *chatgpt.ImageGenerationError
-	if !errors.As(mapped, &unwrapped) {
+	if !errors.As(newImageError(nonPolicyTechnicalFailures[0]), &unwrapped) {
 		t.Fatal("ImageError must unwrap underlying error via errors.As")
 	}
 }
@@ -181,5 +187,10 @@ func TestImagesConcurrentShardsCancelImmediatelyOnPolicyViolation(t *testing.T) 
 	}
 	if codexCalls.Load() > 2 {
 		t.Fatalf("policy violation must not retry accounts, codexCalls=%d", codexCalls.Load())
+	}
+
+	// 验证 callLog == nil 时调用 Images 不会触发空指针 panic。
+	if _, err := ai.Images(context.Background(), ImageRequest{Prompt: "nil callLog check", Model: "gpt-image-2.6", Count: 1}, nil); err == nil {
+		t.Fatal("expected policy violation error when callLog is nil")
 	}
 }
