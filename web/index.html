@@ -1108,8 +1108,8 @@
           <ui-date class="gallery-range" mode="range" placeholder="创建日期" x-model="range" @input="load()"></ui-date>
           <span class="spacer"></span>
           <div class="tabs tabs-box tabs-sm" role="tablist">
+            <button type="button" role="tab" class="tab" :class="{ 'tab-active': view === 'table' }" @click="view = 'table'">列表</button>
             <button type="button" role="tab" class="tab" :class="{ 'tab-active': view === 'card' }" @click="view = 'card'">卡片</button>
-            <button type="button" role="tab" class="tab" :class="{ 'tab-active': view === 'table' }" @click="view = 'table'">表格</button>
           </div>
         </div>
 

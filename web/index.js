@@ -1507,7 +1507,7 @@ Alpine.data("gallery", () => ({
   loading: true,
   busy: null,
   range: [],
-  view: "card",
+  view: "table",
   page: 1,
   size: 12,
   selected: [],
