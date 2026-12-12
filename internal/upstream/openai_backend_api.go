@@ -63,7 +63,11 @@ type ClientProvider interface {
 }
 
 func NewOpenAIBackendAPI(token string, accountProxy string, proxy ClientProvider, cfg *config.Config) *OpenAIBackendAPI {
-	options := OpenAIBackendOptions{DefaultUpstreamModelName: cfg.DefaultModel, DefaultThinkingEffort: cfg.ThinkingEffort, ImagePollTimeoutSeconds: float64(cfg.Image.PollTimeoutSeconds), ImagePollIntervalSeconds: cfg.Image.PollIntervalSeconds, ImagePollInitialWait: cfg.Image.PollInitialWaitSeconds}
+	return NewOpenAIBackendAPIFromSnapshot(token, accountProxy, proxy, cfg.Snapshot())
+}
+
+func NewOpenAIBackendAPIFromSnapshot(token string, accountProxy string, proxy ClientProvider, settings config.RuntimeSettings) *OpenAIBackendAPI {
+	options := OpenAIBackendOptions{DefaultUpstreamModelName: settings.DefaultModel, DefaultThinkingEffort: settings.ThinkingEffort, ImagePollTimeoutSeconds: float64(settings.Image.PollTimeoutSeconds), ImagePollIntervalSeconds: settings.Image.PollIntervalSeconds, ImagePollInitialWait: settings.Image.PollInitialWaitSeconds}
 	return &OpenAIBackendAPI{baseURL: chatGPTBaseURL, accessToken: token, accountProxy: accountProxy, proxy: proxy, options: options, deviceID: uuid.NewString(), sessionID: uuid.NewString(), build: defaultBuildNumber, version: defaultDataBuild}
 }
 

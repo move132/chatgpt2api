@@ -7,9 +7,9 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
-	"io"
 	"image"
 	"image/png"
+	"io"
 	"mime"
 	"os"
 	"path/filepath"
@@ -47,7 +47,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 	digest := md5.Sum(data)
 	now := time.Now()
 	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), strconvTime(now)+"_"+hex.EncodeToString(digest[:])+".png"))
-	settings := s.config.Image.Storage
+	settings := s.config.Snapshot().Image.Storage
 	local, webdav := settings.Mode != "webdav", settings.Enabled && (settings.Mode == "webdav" || settings.Mode == "both")
 	remote := ""
 	if local {
@@ -63,7 +63,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 		}
 	}
 	if webdav {
-		client := s.webdav()
+		client := webdavClient(settings)
 		if err := client.MkdirAll(filepath.ToSlash(filepath.Dir(filepath.Join(settings.WebDAVRootPath, rel))), 0755); err != nil {
 			return StoredImage{}, err
 		}
@@ -105,7 +105,8 @@ func (s *ImageService) Bytes(ctx context.Context, rel string) ([]byte, error) {
 	if err != nil || !item.WebDAV {
 		return nil, repository.ErrNotFound
 	}
-	return s.webdav().Read(filepath.ToSlash(filepath.Join(s.config.Image.Storage.WebDAVRootPath, rel)))
+	settings := s.config.Snapshot().Image.Storage
+	return webdavClient(settings).Read(filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel)))
 }
 func (s *ImageService) Thumbnail(ctx context.Context, rel string) (string, error) {
 	target, err := s.thumbnailPath(rel)
@@ -214,11 +215,12 @@ func (s *ImageService) List(ctx context.Context, baseURL string, query string, s
 		return items[i].CreatedAt > items[j].CreatedAt
 	})
 	result := []map[string]any{}
-	apiBase := s.config.BaseURL
+	cfg := s.config.Snapshot()
+	apiBase := cfg.BaseURL
 	if apiBase == "" {
 		apiBase = baseURL
 	}
-	public := s.config.Image.Storage.PublicBaseURL
+	public := cfg.Image.Storage.PublicBaseURL
 	for _, item := range items {
 		if query != "" && !strings.Contains(item.Name, query) || startDate != "" && item.Date < startDate || endDate != "" && item.Date > endDate {
 			continue
@@ -245,7 +247,8 @@ func (s *ImageService) Delete(ctx context.Context, rel string) (bool, error) {
 	defer s.mu.Unlock()
 	item, err := s.repo.File(ctx, rel)
 	if err == nil && item.WebDAV {
-		if err := s.webdav().Remove(filepath.ToSlash(filepath.Join(s.config.Image.Storage.WebDAVRootPath, rel))); err == nil {
+		settings := s.config.Snapshot().Image.Storage
+		if err := webdavClient(settings).Remove(filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel))); err == nil {
 			removed = true
 		} else if !removed {
 			return false, err
@@ -310,7 +313,8 @@ func (s *ImageService) Zip(ctx context.Context, paths []string, output io.Writer
 }
 
 func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
-	if !s.config.Image.Storage.Enabled || s.config.Image.Storage.Mode == "local" {
+	settings := s.config.Snapshot().Image.Storage
+	if !settings.Enabled || settings.Mode == "local" {
 		return nil, errors.New("WebDAV 图片存储未启用")
 	}
 	s.mu.Lock()
@@ -330,7 +334,7 @@ func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
 		return nil, err
 	}
 	uploaded, skipped, failed := 0, 0, 0
-	client := s.webdav()
+	client := webdavClient(settings)
 	for _, file := range local {
 		item, exists := indexed[file.rel]
 		if item.WebDAV {
@@ -347,7 +351,7 @@ func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
 		if exists {
 			item.ID, item.ContentType, item.CreatedAt = current.ID, current.ContentType, current.CreatedAt
 		}
-		remote := filepath.ToSlash(filepath.Join(s.config.Image.Storage.WebDAVRootPath, file.rel))
+		remote := filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, file.rel))
 		if err := client.MkdirAll(filepath.Dir(remote), 0755); err != nil {
 			failed++
 			continue
@@ -356,7 +360,7 @@ func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
 			failed++
 			continue
 		}
-		item.Local, item.WebDAV, item.Storage, item.RemoteURL = true, true, "both", strings.TrimSuffix(s.config.Image.Storage.WebDAVURL, "/")+"/"+remote
+		item.Local, item.WebDAV, item.Storage, item.RemoteURL = true, true, "both", strings.TrimSuffix(settings.WebDAVURL, "/")+"/"+remote
 		if err := s.repo.SaveFile(ctx, item); err != nil {
 			failed++
 			continue
@@ -367,11 +371,12 @@ func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
 }
 
 func (s *ImageService) TestWebDAV() map[string]any {
-	if s.config.Image.Storage.WebDAVURL == "" {
+	settings := s.config.Snapshot().Image.Storage
+	if settings.WebDAVURL == "" {
 		return map[string]any{"ok": false, "status": 0, "error": "WebDAV URL is required"}
 	}
-	client := s.webdav()
-	path := filepath.ToSlash(filepath.Join(s.config.Image.Storage.WebDAVRootPath, ".chatgpt2api_webdav_test.txt"))
+	client := webdavClient(settings)
+	path := filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, ".chatgpt2api_webdav_test.txt"))
 	err := client.Write(path, []byte("chatgpt2api webdav test\n"), 0644)
 	if err == nil {
 		err = client.Remove(path)
@@ -472,7 +477,7 @@ func (s *ImageService) CleanupExpired(ctx context.Context) error {
 	if err := os.MkdirAll(s.root, 0755); err != nil {
 		return err
 	}
-	cutoffTime := time.Now().Add(-time.Duration(s.config.Image.RetentionDays) * 24 * time.Hour)
+	cutoffTime := time.Now().Add(-time.Duration(s.config.Snapshot().Image.RetentionDays) * 24 * time.Hour)
 	err := filepath.Walk(s.root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -511,8 +516,7 @@ func (s *ImageService) path(rel string) (string, error) {
 	}
 	return path, nil
 }
-func (s *ImageService) webdav() *gowebdav.Client {
-	settings := s.config.Image.Storage
+func webdavClient(settings config.ImageStorage) *gowebdav.Client {
 	return gowebdav.NewClient(settings.WebDAVURL, settings.WebDAVUsername, settings.WebDAVPassword)
 }
 

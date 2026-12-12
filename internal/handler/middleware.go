@@ -35,7 +35,7 @@ func Admin(c *gin.Context) {
 
 func LimitBody(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, cfg.MaxUploadMB<<20)
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, cfg.Snapshot().MaxUploadMB<<20)
 		c.Next()
 	}
 }

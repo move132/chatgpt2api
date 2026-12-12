@@ -304,3 +304,109 @@ func TestAIReviewErrorHandlingInImageAndTaskHandlers(t *testing.T) {
 		t.Fatalf("writeTask status = %d, want 503", recTask.Code)
 	}
 }
+
+func BenchmarkCachedChatSSE(b *testing.B) {
+	gin.SetMode(gin.TestMode)
+	repo, err := repository.Open("sqlite:///" + filepath.Join(b.TempDir(), "cache.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer repo.Close()
+	cfg := &config.Config{Cache: config.CacheSettings{Enabled: true, StreamCache: true, TTLSeconds: 600, MaxEntries: 16}}
+	ai := service.NewAIService(nil, nil, nil, nil, nil, cfg)
+	h := NewAIHandler(ai, service.NewLogService(repo))
+	body := map[string]any{"model": "auto", "prompt": "hello", "stream": true}
+	raw, _ := json.Marshal(body)
+	key := ai.ProtocolCacheKey("chat.completions", body, []map[string]any{{"role": "user", "content": "hello"}}, true)
+	events := make([]gin.H, 1024)
+	for i := range events {
+		events[i] = gin.H{"id": "chatcmpl-1", "model": "auto", "object": "chat.completion.chunk", "choices": []any{gin.H{"index": 0, "delta": gin.H{"content": "文字"}, "finish_reason": nil}}}
+	}
+	seed, _ := gin.CreateTestContext(httptest.NewRecorder())
+	emit, finish := h.streamProtocol(seed, key)
+	for _, event := range events {
+		emit(event)
+	}
+	finish(true)
+	b.ReportAllocs()
+	for b.Loop() {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+		c.Set("identity", service.Identity{ID: "test"})
+		h.chat(c)
+		if rec.Code != http.StatusOK || !bytes.HasSuffix(rec.Body.Bytes(), []byte("data: [DONE]\n\n")) {
+			b.Fatal("missing stream terminator")
+		}
+	}
+}
+
+func TestProtocolReplayAndLogCompletion(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo, err := repository.Open("sqlite:///" + filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	logs := service.NewLogService(repo)
+	cfg := &config.Config{Cache: config.CacheSettings{Enabled: true, StreamCache: true, TTLSeconds: 60, MaxEntries: 8}}
+	ai := service.NewAIService(nil, nil, nil, logs, nil, cfg)
+	h := NewAIHandler(ai, logs)
+	messages := []map[string]any{{"role": "user", "content": "hello"}}
+	count := 0
+	for _, name := range []string{"chat.completions", "responses"} {
+		for _, stream := range []bool{false, true} {
+			body := map[string]any{"model": "auto", "input": "hello", "prompt": "hello", "stream": stream}
+			key := ai.ProtocolCacheKey(name, body, messages, stream)
+			orig := httptest.NewRecorder()
+			seed, _ := gin.CreateTestContext(orig)
+			item := gin.H{"protocol": name, "number": int64(1<<54 + 1), "text": "猫\n\n<>&"}
+			if stream {
+				emit, finish := h.streamProtocol(seed, key)
+				emit(item)
+				emit(gin.H{"end": true})
+				finish(true)
+			} else {
+				h.writeProtocolJSON(seed, key, item)
+			}
+			payload, _ := json.Marshal(body)
+			dst := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(dst)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+strings.ReplaceAll(name, ".", "/"), bytes.NewReader(payload))
+			c.Set("identity", service.Identity{ID: "test"})
+			if name == "responses" {
+				h.responses(c)
+			} else {
+				h.chat(c)
+			}
+			if dst.Code != 200 || !bytes.Equal(orig.Body.Bytes(), dst.Body.Bytes()) || dst.Header().Get("Content-Type") != orig.Header().Get("Content-Type") {
+				t.Fatalf("%s stream=%t: %q vs %q", name, stream, dst.Body.String(), orig.Body.String())
+			}
+			count++
+		}
+	}
+	rows, _, err := logs.List(t.Context(), "", "", 1, 10)
+	if err != nil || len(rows) != count {
+		t.Fatalf("logs=%d err=%v", len(rows), err)
+	}
+	for _, row := range rows {
+		if row.Status != "success" || row.Detail["ended_at"] == nil || row.Detail["stage"] != "命中缓存" || row.Detail["cache"] != nil {
+			t.Fatalf("unfinished cache hit: %v", row.Detail)
+		}
+	}
+	for _, tc := range []struct {
+		key     string
+		value   any
+		success bool
+	}{
+		{"", true, true}, {"failed", true, false}, {"invalid", make(chan int), true},
+	} {
+		seed, _ := gin.CreateTestContext(httptest.NewRecorder())
+		emit, finish := h.streamProtocol(seed, tc.key)
+		emit(gin.H{"test": tc.value})
+		finish(tc.success)
+		if _, ok := ai.CachedProtocol(tc.key); ok {
+			t.Fatal("bypassed or failed stream was cached")
+		}
+	}
+}

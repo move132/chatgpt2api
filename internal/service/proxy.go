@@ -94,7 +94,8 @@ func (s *ProxyService) TLSClient(accountProxy string, resource bool, timeoutSeco
 }
 
 func (s *ProxyService) UpstreamClearance(ctx context.Context, targetURL string) (string, map[string]string) {
-	if !s.config.ProxyRuntime.Enabled || s.config.ProxyRuntime.Clearance.Mode == "none" {
+	cfg := s.config.Snapshot()
+	if !cfg.ProxyRuntime.Enabled || cfg.ProxyRuntime.Clearance.Mode == "none" {
 		return "", nil
 	}
 	bundle := s.CachedClearance("chatgpt.com")
@@ -105,8 +106,9 @@ func (s *ProxyService) UpstreamClearance(ctx context.Context, targetURL string) 
 }
 
 func (s *ProxyService) RefreshClearance(ctx context.Context, targetURL string) (Clearance, error) {
-	settings := s.config.ProxyRuntime.Clearance
-	if !s.config.ProxyRuntime.Enabled || settings.Mode == "none" {
+	cfg := s.config.Snapshot()
+	settings := cfg.ProxyRuntime.Clearance
+	if !cfg.ProxyRuntime.Enabled || settings.Mode == "none" {
 		return Clearance{}, errors.New("clearance is disabled")
 	}
 	parsed, err := url.Parse(targetURL)
@@ -124,7 +126,7 @@ func (s *ProxyService) RefreshClearance(ctx context.Context, targetURL string) (
 		s.mu.Unlock()
 		return bundle, nil
 	}
-	payload, _ := json.Marshal(map[string]any{"cmd": "request.get", "url": targetURL, "maxTimeout": settings.TimeoutSeconds * 1000, "proxy": map[string]string{"url": s.config.ProxyRuntime.ProxyURL}})
+	payload, _ := json.Marshal(map[string]any{"cmd": "request.get", "url": targetURL, "maxTimeout": settings.TimeoutSeconds * 1000, "proxy": map[string]string{"url": cfg.ProxyRuntime.ProxyURL}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, settings.FlareSolverrURL+"/v1", strings.NewReader(string(payload)))
 	if err != nil {
 		return Clearance{}, err
@@ -178,7 +180,7 @@ func (s *ProxyService) Status() map[string]any {
 		hosts = append(hosts, host)
 	}
 	s.mu.RUnlock()
-	runtime := s.config.ProxyRuntime
+	runtime := s.config.Snapshot().ProxyRuntime
 	proxyURL, proxySource := s.proxy("", false, true)
 	return map[string]any{"enabled": runtime.Enabled, "egress_mode": runtime.EgressMode, "proxy_source": proxySource, "has_proxy": proxyURL != "", "clearance_enabled": runtime.Enabled && runtime.Clearance.Mode != "none", "clearance_mode": runtime.Clearance.Mode, "has_clearance_bundle": len(hosts) > 0, "cached_clearance_hosts": hosts}
 }
@@ -210,16 +212,17 @@ func (s *ProxyService) proxy(accountProxy string, resource bool, upstream bool) 
 	if accountProxy != "" {
 		return normalizeProxyURL(accountProxy), "account"
 	}
-	if upstream && s.config.ProxyRuntime.Enabled && s.config.ProxyRuntime.EgressMode == "single_proxy" {
-		if resource && s.config.ProxyRuntime.ResourceProxyURL != "" {
-			return normalizeProxyURL(s.config.ProxyRuntime.ResourceProxyURL), "runtime_resource"
+	cfg := s.config.Snapshot()
+	if upstream && cfg.ProxyRuntime.Enabled && cfg.ProxyRuntime.EgressMode == "single_proxy" {
+		if resource && cfg.ProxyRuntime.ResourceProxyURL != "" {
+			return normalizeProxyURL(cfg.ProxyRuntime.ResourceProxyURL), "runtime_resource"
 		}
-		if s.config.ProxyRuntime.ProxyURL != "" {
-			return normalizeProxyURL(s.config.ProxyRuntime.ProxyURL), "runtime"
+		if cfg.ProxyRuntime.ProxyURL != "" {
+			return normalizeProxyURL(cfg.ProxyRuntime.ProxyURL), "runtime"
 		}
 	}
-	if s.config.Proxy != "" {
-		return normalizeProxyURL(s.config.Proxy), "global"
+	if cfg.Proxy != "" {
+		return normalizeProxyURL(cfg.Proxy), "global"
 	}
 	return "", "direct"
 }

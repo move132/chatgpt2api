@@ -207,73 +207,55 @@ func (r *Repository) TouchAccount(ctx context.Context, email string, now string)
 	return nil
 }
 
-func (r *Repository) AcquireImageAccount(ctx context.Context, routes []string, plans []string, concurrency int, attempted map[string]bool) (Account, bool, error) {
-	var candidates []Account
-	db := r.db.WithContext(ctx).Where("status = ? AND quota > 0", "正常")
-	webRoute := slices.Contains(routes, "web")
-	if !webRoute {
-		db = db.Where("is_codex = ?", true)
-	}
-	if len(plans) > 0 {
-		db = db.Where("type IN ?", plans)
-	}
-	if err := db.Select("id", "email").Order("last_used_at ASC, id ASC").Limit(100).Find(&candidates).Error; err != nil {
-		return Account{}, false, err
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	for _, candidate := range candidates {
-		if attempted[*candidate.Email] {
-			continue
-		}
-		claim := r.db.WithContext(ctx).Model(&Account{}).Where(
-			"id = ? AND status = ? AND quota > 0 AND image_inflight < ?",
-			candidate.ID, "正常", concurrency,
-		)
-		if !webRoute {
-			claim = claim.Where("is_codex = ?", true)
-		}
-		if len(plans) > 0 {
-			claim = claim.Where("type IN ?", plans)
-		}
-		result := claim.Updates(map[string]any{"image_inflight": gorm.Expr("image_inflight + ?", 1), "last_used_at": now})
-		if result.Error != nil {
-			return Account{}, false, result.Error
-		}
-		if result.RowsAffected == 0 {
-			continue
-		}
-		item, err := r.AccountByID(ctx, candidate.ID)
-		if err != nil {
-			return Account{}, false, err
-		}
-		return item, true, nil
-	}
-	return Account{}, false, nil
-}
-
-// ImageAccountAvailable 判断是否还有本次请求未尝试过、当前可用的图片账号。
-// 被并发占满但仍能轮到的账号算可用（调用方应继续等待）；已尝试过的账号不算，
-// 避免账号都试过一遍后还在空转。
-func (r *Repository) ImageAccountAvailable(ctx context.Context, routes []string, plans []string, attempted map[string]bool) (bool, error) {
-	db := r.db.WithContext(ctx).Model(&Account{}).Where("status = ? AND quota > 0", "正常")
+func (r *Repository) imageAccounts(ctx context.Context, routes, plans []string, attempted map[string]bool) *gorm.DB {
+	db := r.db.WithContext(ctx).Model(&Account{}).Where("status = ? AND quota > 0 AND email <> ''", "正常")
 	if !slices.Contains(routes, "web") {
 		db = db.Where("is_codex = ?", true)
 	}
 	if len(plans) > 0 {
 		db = db.Where("type IN ?", plans)
 	}
-	if len(attempted) > 0 {
-		emails := make([]string, 0, len(attempted))
-		for email := range attempted {
-			emails = append(emails, email)
+	excluded := make([]string, 0, len(attempted))
+	for email, tried := range attempted {
+		if tried {
+			excluded = append(excluded, email)
 		}
-		db = db.Where("email NOT IN ?", emails)
 	}
-	var count int64
-	if err := db.Count(&count).Error; err != nil {
-		return false, err
+	if len(excluded) > 0 {
+		db = db.Where("email NOT IN ?", excluded)
 	}
-	return count > 0, nil
+	return db
+}
+
+func (r *Repository) AcquireImageAccount(ctx context.Context, routes []string, plans []string, concurrency int, attempted map[string]bool) (Account, bool, error) {
+	// 先过滤满载账号再分页。查询与条件更新复用同一组条件，避免并发超领。
+	eligible := r.imageAccounts(ctx, routes, plans, attempted).Where("image_inflight < ?", concurrency).Session(&gorm.Session{})
+	var ids []int64
+	if err := eligible.Order("last_used_at ASC, id ASC").Limit(100).Pluck("id", &ids).Error; err != nil {
+		return Account{}, false, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, id := range ids {
+		result := eligible.Where("id = ?", id).Updates(map[string]any{"image_inflight": gorm.Expr("image_inflight + 1"), "last_used_at": now})
+		if result.Error != nil {
+			return Account{}, false, result.Error
+		}
+		if result.RowsAffected > 0 {
+			item, err := r.AccountByID(ctx, id)
+			if err != nil {
+				r.ReleaseImageAccountByID(context.WithoutCancel(ctx), id)
+				return Account{}, false, err
+			}
+			return item, true, nil
+		}
+	}
+	return Account{}, false, nil
+}
+
+// 满载的账号仍值得等待，已尝试的账号除外。
+func (r *Repository) ImageAccountAvailable(ctx context.Context, routes []string, plans []string, attempted map[string]bool) (bool, error) {
+	result := r.imageAccounts(ctx, routes, plans, attempted).Select("id").Limit(1).Find(&Account{})
+	return result.RowsAffected > 0, result.Error
 }
 
 func (r *Repository) ReleaseImageAccount(ctx context.Context, email string, success bool, now string) (Account, error) {

@@ -28,9 +28,10 @@ func (h *CatalogHandler) list(c *gin.Context) {
 		return
 	}
 	data := make([]gin.H, 0, len(ids))
+	imageModel := h.config.Snapshot().ImageModelName
 	for _, id := range ids {
 		item := gin.H{"id": id, "object": "model", "created": 0, "owned_by": "chatgpt2api", "permission": []any{}, "root": id, "parent": nil}
-		if id == h.config.ImageModelName {
+		if id == imageModel {
 			item["type"] = "image"
 		}
 		data = append(data, item)

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"time"
 
@@ -44,11 +45,7 @@ func (s *LogService) NewCallLog(identity Identity, endpoint string, model string
 	events := []map[string]any{{"time": stamp, "elapsed_ms": int64(0), "message": "调用已接收"}}
 	detail := map[string]any{"key_id": identity.ID, "key_name": identity.Name, "role": identity.Role, "endpoint": endpoint, "model": model, "started_at": stamp, "updated_at": stamp, "duration_ms": int64(0), "status": "running", "stage": "调用已接收", "events": events}
 	if requestText != "" {
-		value := []rune(requestText)
-		if len(value) > 1000 {
-			requestText = string(value[:999]) + "…"
-		}
-		detail["request_text"] = requestText
+		detail["request_text"] = requestPreview(requestText)
 	}
 	call := &CallLog{service: s, identity: identity, summary: summary, started: started, detail: detail, events: events}
 	item, err := s.createAt(context.Background(), started, summary+"调用已接收", detail)
@@ -58,7 +55,28 @@ func (s *LogService) NewCallLog(identity Identity, endpoint string, model string
 	return call
 }
 
+// Log at most 1,000 runes without expanding an entire multimodal request.
+func requestPreview(text string) string {
+	n, last := 0, 0
+	for i := range text {
+		if n == 1000 {
+			return text[:last] + "…"
+		}
+		n++
+		last = i
+	}
+	return text
+}
+
 func (l *CallLog) Add(message string, detail map[string]any) {
+	l.record(message, nil, detail)
+}
+
+func (l *CallLog) Save(suffix, status string, detail map[string]any) {
+	l.record(suffix, &status, detail)
+}
+
+func (l *CallLog) record(message string, status *string, detail map[string]any) {
 	if l == nil {
 		return
 	}
@@ -68,13 +86,19 @@ func (l *CallLog) Add(message string, detail map[string]any) {
 		return
 	}
 	now := time.Now()
-	event := map[string]any{"time": now.UTC().Format(time.RFC3339), "elapsed_ms": time.Since(l.started).Milliseconds(), "message": message}
-	if len(detail) > 0 {
+	event := map[string]any{"time": now.UTC().Format(time.RFC3339), "elapsed_ms": now.Sub(l.started).Milliseconds(), "message": message}
+	if status != nil {
+		l.finished = true
+		maps.Copy(l.detail, detail)
+		l.detail["ended_at"], l.detail["status"] = event["time"], *status
+	} else if len(detail) > 0 {
 		event["detail"] = detail
 	}
 	l.events = append(l.events, event)
 	l.detail["updated_at"], l.detail["duration_ms"], l.detail["stage"], l.detail["events"] = event["time"], event["elapsed_ms"], message, l.events
-	l.persist(l.summary + message)
+	if l.id != "" {
+		l.service.repo.UpdateLog(context.Background(), l.id, l.summary+message, l.detail)
+	}
 }
 
 func (l *CallLog) Update(detail map[string]any) {
@@ -86,36 +110,8 @@ func (l *CallLog) Update(detail map[string]any) {
 	if l.finished {
 		return
 	}
-	for key, value := range detail {
-		l.detail[key] = value
-	}
+	maps.Copy(l.detail, detail)
 	l.detail["updated_at"], l.detail["duration_ms"] = time.Now().UTC().Format(time.RFC3339), time.Since(l.started).Milliseconds()
-}
-
-func (l *CallLog) Save(suffix string, status string, detail map[string]any) {
-	if l == nil {
-		return
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.finished {
-		return
-	}
-	l.finished = true
-	for key, value := range detail {
-		l.detail[key] = value
-	}
-	now := time.Now()
-	event := map[string]any{"time": now.UTC().Format(time.RFC3339), "elapsed_ms": time.Since(l.started).Milliseconds(), "message": suffix}
-	l.events = append(l.events, event)
-	l.detail["ended_at"], l.detail["updated_at"], l.detail["duration_ms"], l.detail["status"], l.detail["stage"], l.detail["events"] = event["time"], event["time"], event["elapsed_ms"], status, suffix, l.events
-	l.persist(l.summary + suffix)
-}
-
-func (l *CallLog) persist(summary string) {
-	if l.id != "" {
-		l.service.repo.UpdateLog(context.Background(), l.id, summary, l.detail)
-	}
 }
 
 func (s *LogService) Delete(ctx context.Context, ids []string) (int64, error) {

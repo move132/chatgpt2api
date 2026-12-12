@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
@@ -15,6 +16,7 @@ const maxActiveTasks = 10
 var ErrTooManyTasks = errors.New("进行中的任务太多了，请等一部分完成后再提交")
 
 type TaskService struct {
+	submitMu sync.Mutex
 	repo     *repository.Repository
 	ai       *AIService
 	config   *config.Config
@@ -46,18 +48,18 @@ func (s *TaskService) List(ctx context.Context, ownerID string, ids []int64, typ
 }
 
 func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, request ImageRequest, historyID *int64, turnID *int64, kind string) (repository.Task, error) {
+	cfg := s.config.Snapshot()
 	if request.Model == "" || request.Model == "auto" {
-		request.Model = s.config.ImageModelName
+		request.Model = cfg.ImageModelName
 	}
-	active, err := s.repo.CountActiveTasks(ctx, identity.ID)
-	if err != nil {
-		return repository.Task{}, err
+	// 已满时避免发起外部审核。审核可能很慢，完成后仍须在入队时复查。
+	if s.config.AIReviewSettings().Enabled {
+		if err := s.checkCapacity(ctx, identity.ID); err != nil {
+			return repository.Task{}, err
+		}
 	}
-	if active >= maxActiveTasks {
-		return repository.Task{}, ErrTooManyTasks
-	}
-	if s.config.BaseURL != "" {
-		request.BaseURL = s.config.BaseURL
+	if cfg.BaseURL != "" {
+		request.BaseURL = cfg.BaseURL
 	}
 	if s.ai != nil && s.config.MatchSensitiveWord(request.Prompt) == "" {
 		path := map[string]string{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[kind]
@@ -78,7 +80,32 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	}
 	now := time.Now().UTC()
 	item := repository.Task{OwnerID: identity.ID, HistoryID: historyID, TurnID: turnID, Title: taskTitle, Type: kind, Status: "queued", Prompt: request.Prompt, Model: request.Model, Size: request.Size, Quality: request.Quality, OutputCount: request.Count, BaseURL: request.BaseURL, CreatedAt: now, UpdatedAt: now}
-	item, err = s.repo.SaveTask(ctx, item)
+	item, err := s.enqueue(ctx, item)
+	if err == nil {
+		go s.runImage(identity, item, request)
+	}
+	return item, err
+}
+
+func (s *TaskService) checkCapacity(ctx context.Context, owner string) error {
+	active, err := s.repo.CountActiveTasks(ctx, owner)
+	if err != nil {
+		return err
+	}
+	if active >= maxActiveTasks {
+		return ErrTooManyTasks
+	}
+	return nil
+}
+
+// 一个服务实例内，容量检查和创建任务串行执行。审核及图片生成均在锁外。
+func (s *TaskService) enqueue(ctx context.Context, item repository.Task) (repository.Task, error) {
+	s.submitMu.Lock()
+	defer s.submitMu.Unlock()
+	if err := s.checkCapacity(ctx, item.OwnerID); err != nil {
+		return repository.Task{}, err
+	}
+	item, err := s.repo.SaveTask(ctx, item)
 	if err != nil {
 		return item, err
 	}
@@ -88,11 +115,7 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	if item.TurnID == nil {
 		item.TurnID = &item.ID
 	}
-	item, err = s.repo.SaveTask(ctx, item)
-	if err == nil {
-		go s.runImage(identity, item, request)
-	}
-	return item, err
+	return s.repo.SaveTask(ctx, item)
 }
 
 func (s *TaskService) runImage(identity Identity, task repository.Task, request ImageRequest) {
@@ -127,7 +150,7 @@ func (s *TaskService) runImage(identity Identity, task repository.Task, request 
 }
 
 func (s *TaskService) CleanupExpired(ctx context.Context) error {
-	return s.repo.DeleteFinishedTasksBefore(ctx, time.Now().AddDate(0, 0, -s.config.Image.RetentionDays))
+	return s.repo.DeleteFinishedTasksBefore(ctx, time.Now().AddDate(0, 0, -s.config.Snapshot().Image.RetentionDays))
 }
 func title(value string) string {
 	runes := []rune(value)
@@ -136,4 +159,3 @@ func title(value string) string {
 	}
 	return value
 }
-

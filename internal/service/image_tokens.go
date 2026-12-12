@@ -1,15 +1,18 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"image"
+	"image/gif"
+	"io"
 	"math"
 	"regexp"
 	"strconv"
 	"strings"
 
-	"github.com/disintegration/imaging"
 	"github.com/tiktoken-go/tokenizer"
 	_ "golang.org/x/image/webp"
 )
@@ -25,17 +28,16 @@ func ImageUsage(request ImageRequest, results []ImageResult) map[string]any {
 	inputText := CountTextTokens(request.Prompt, request.Model)
 	inputImages := 0
 	for _, data := range request.Images {
-		if width, height, ok := imageDimensions(data); ok {
-			inputImages += countImageInputTokens(width, height)
-		}
+		inputImages += imageInputTokens(data)
 	}
 	fallbackWidth, fallbackHeight := parseImageSize(request.Size)
 	output := 0
 	for _, result := range results {
 		width, height := fallbackWidth, fallbackHeight
-		if data, err := base64.StdEncoding.DecodeString(result.B64); err == nil {
-			if resultWidth, resultHeight, ok := imageDimensions(data); ok {
-				width, height = resultWidth, resultHeight
+		if result.B64 != "" {
+			decoded := base64.NewDecoder(base64.StdEncoding, strings.NewReader(result.B64))
+			if w, h, ok := imageDimensions(decoded); ok {
+				width, height = w, h
 			}
 		}
 		output += countGeneratedImageTokens(width, height, request.Quality)
@@ -87,9 +89,7 @@ func CountMessageImageTokens(messages []map[string]any) int {
 		for _, raw := range parts {
 			part, _ := raw.(map[string]any)
 			data, _ := part["data"].([]byte)
-			if width, height, ok := imageDimensions(data); ok {
-				total += countImageInputTokens(width, height)
-			}
+			total += imageInputTokens(data)
 		}
 	}
 	return total
@@ -106,17 +106,6 @@ func CompletionUsage(messages []map[string]any, output string, model string) map
 		"prompt_tokens": inputText + inputImages, "completion_tokens": outputText, "total_tokens": inputText + inputImages + outputText,
 		"prompt_tokens_details":     map[string]any{"text_tokens": inputText, "image_tokens": inputImages, "cached_tokens": 0, "audio_tokens": 0},
 		"completion_tokens_details": map[string]any{"text_tokens": outputText, "image_tokens": 0, "reasoning_tokens": 0, "audio_tokens": 0, "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0},
-	}
-}
-
-func ChatImageUsage(request ImageRequest, results []ImageResult) map[string]any {
-	usage := ImageUsage(request, results)
-	inputDetails := usage["input_tokens_details"].(map[string]any)
-	outputDetails := usage["output_tokens_details"].(map[string]any)
-	return map[string]any{
-		"prompt_tokens": usage["input_tokens"], "completion_tokens": usage["output_tokens"], "total_tokens": usage["total_tokens"],
-		"prompt_tokens_details":     map[string]any{"text_tokens": inputDetails["text_tokens"], "image_tokens": inputDetails["image_tokens"], "cached_tokens": 0, "audio_tokens": 0},
-		"completion_tokens_details": map[string]any{"text_tokens": 0, "image_tokens": outputDetails["image_tokens"], "reasoning_tokens": 0, "audio_tokens": 0, "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0},
 	}
 }
 
@@ -145,13 +134,30 @@ func messageText(value any) string {
 	return result.String()
 }
 
-func imageDimensions(data []byte) (int, int, bool) {
-	value, err := imaging.Decode(bytes.NewReader(data))
-	if err != nil {
-		return 0, 0, false
+func imageInputTokens(data []byte) int {
+	if len(data) == 0 {
+		return 0
 	}
-	bounds := value.Bounds()
-	return bounds.Dx(), bounds.Dy(), bounds.Dx() > 0 && bounds.Dy() > 0
+	width, height, ok := imageDimensions(bytes.NewReader(data))
+	if !ok {
+		return 0
+	}
+	return countImageInputTokens(width, height)
+}
+
+// 用量估算只读图片头。GIF 的逻辑画布可能大于第一帧，沿用原先的第一帧尺寸。
+func imageDimensions(r io.Reader) (int, int, bool) {
+	reader := bufio.NewReader(r)
+	if prefix, _ := reader.Peek(3); string(prefix) == "GIF" {
+		frame, err := gif.Decode(reader)
+		if err != nil {
+			return 0, 0, false
+		}
+		bounds := frame.Bounds()
+		return bounds.Dx(), bounds.Dy(), !bounds.Empty()
+	}
+	cfg, _, err := image.DecodeConfig(reader)
+	return cfg.Width, cfg.Height, err == nil && cfg.Width > 0 && cfg.Height > 0
 }
 
 func countImageInputTokens(width int, height int) int {

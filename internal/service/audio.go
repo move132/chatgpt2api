@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
@@ -19,48 +18,16 @@ type AudioService struct {
 	logs     *LogService
 	proxy    *ProxyService
 	config   *config.Config
-	cacheMu  sync.Mutex
-	cache    map[string]cachedSpeech
+	cache    ttlCache[cachedSpeech]
 }
 
 type cachedSpeech struct {
 	Data        []byte
 	ContentType string
-	ExpiresAt   time.Time
 }
 
 func NewAudioService(accounts *AccountService, logs *LogService, proxy *ProxyService, config *config.Config) *AudioService {
-	return &AudioService{accounts: accounts, logs: logs, proxy: proxy, config: config, cache: map[string]cachedSpeech{}}
-}
-
-// 合成一次要经过一轮上游对话，同一段文本重复合成就没必要再跑一遍。
-func (s *AudioService) cachedSpeech(key string) ([]byte, string, bool) {
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
-	item, ok := s.cache[key]
-	if !ok {
-		return nil, "", false
-	}
-	if time.Now().After(item.ExpiresAt) {
-		delete(s.cache, key)
-		return nil, "", false
-	}
-	return item.Data, item.ContentType, true
-}
-
-func (s *AudioService) storeSpeech(key string, data []byte, contentType string) {
-	if len(data) == 0 || len(data) > speechCacheMaxBytes {
-		return
-	}
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
-	if len(s.cache) >= speechCacheMaxEntries {
-		for oldest := range s.cache {
-			delete(s.cache, oldest)
-			break
-		}
-	}
-	s.cache[key] = cachedSpeech{Data: data, ContentType: contentType, ExpiresAt: time.Now().Add(speechCacheTTL)}
+	return &AudioService{accounts: accounts, logs: logs, proxy: proxy, config: config}
 }
 
 type SpeechRequest struct {
@@ -77,9 +44,9 @@ func (s *AudioService) Speech(ctx context.Context, request SpeechRequest, callLo
 		return nil, "", err
 	}
 	cacheKey := request.Input + "\x00" + voice + "\x00" + request.Format
-	if data, contentType, ok := s.cachedSpeech(cacheKey); ok {
+	if hit, ok := s.cache.get(cacheKey); ok {
 		callLog.Add("命中语音缓存", nil)
-		return data, contentType, nil
+		return hit.Data, hit.ContentType, nil
 	}
 	token, err := s.accounts.TextTokenForModel(ctx, nil, nil, "auto")
 	if err != nil {
@@ -100,7 +67,9 @@ func (s *AudioService) Speech(ctx context.Context, request SpeechRequest, callLo
 		return nil, "", err
 	}
 	callLog.Add("上游返回音频", map[string]any{"elapsed_ms": time.Since(started).Milliseconds(), "bytes": len(data)})
-	s.storeSpeech(cacheKey, data, contentType)
+	if len(data) > 0 && len(data) <= speechCacheMaxBytes {
+		s.cache.put(cacheKey, cachedSpeech{Data: data, ContentType: contentType}, speechCacheTTL, speechCacheMaxEntries)
+	}
 	return data, contentType, nil
 }
 

@@ -317,9 +317,7 @@ func (s *AIService) reviewRequest(ctx context.Context, input ReviewInput, callLo
 			Type:   "invalid_request_error",
 			Code:   "ai_review_config_incomplete",
 		}
-		if callLog != nil {
-			callLog.Add("AI 审核配置不完整", map[string]any{"error": err.Error()})
-		}
+		callLog.Add("AI 审核配置不完整", map[string]any{"error": err.Error()})
 		return err
 	}
 
@@ -342,9 +340,7 @@ func (s *AIService) reviewRequest(ctx context.Context, input ReviewInput, callLo
 
 	onFailure := func(event map[string]any) error {
 		logJSONEvent(event)
-		if callLog != nil {
-			callLog.Add("AI 审核异常", map[string]any{"event": event["event"], "fail_open": settings.FailOpen, "error": event["error"]})
-		}
+		callLog.Add("AI 审核异常", map[string]any{"event": event["event"], "fail_open": settings.FailOpen, "error": event["error"]})
 		if settings.FailOpen {
 			return nil
 		}
@@ -388,9 +384,7 @@ func (s *AIService) reviewRequest(ctx context.Context, input ReviewInput, callLo
 	kind, normalized := classifyReviewDecision(decisionRaw)
 	switch kind {
 	case "allow":
-		if callLog != nil {
-			callLog.Add("AI 审核通过", map[string]any{"model": model, "attached_images": attachedImages})
-		}
+		callLog.Add("AI 审核通过", map[string]any{"model": model, "attached_images": attachedImages})
 		return nil
 	case "reject":
 		logJSONEvent(map[string]any{
@@ -400,9 +394,7 @@ func (s *AIService) reviewRequest(ctx context.Context, input ReviewInput, callLo
 			"attached_images": attachedImages,
 			"decision":        truncatePreview(normalized, 100),
 		})
-		if callLog != nil {
-			callLog.Add("AI 审核未通过", map[string]any{"model": model, "attached_images": attachedImages})
-		}
+		callLog.Add("AI 审核未通过", map[string]any{"model": model, "attached_images": attachedImages})
 		return &ReviewError{
 			Err:    errors.New("AI 审核未通过，拒绝本次任务"),
 			Status: http.StatusBadRequest,

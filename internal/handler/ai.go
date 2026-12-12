@@ -88,78 +88,43 @@ func (h *AIHandler) chat(c *gin.Context) {
 	if h.rejectOnTextReview(c, rawMessages, callLog) {
 		return
 	}
-	cacheKey := h.service.ProtocolCacheKey("chat.completions", body, messages, stream)
-	if stream {
-		var cached []gin.H
-		if !search && h.service.CachedProtocol(cacheKey, true, &cached) {
-			startSSE(c)
-			for _, event := range cached {
-				writeSSE(c, event)
-			}
-			c.Writer.WriteString("data: [DONE]\n\n")
-			c.Writer.Flush()
-			callLog.Save("命中缓存", "success", nil)
-			return
-		}
-		id, created := service.NewID("chatcmpl-"), time.Now().Unix()
-		startSSE(c)
-		events := []gin.H{}
-		emit := func(event gin.H) {
-			events = append(events, event)
-			writeSSE(c, event)
-		}
-		emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"role": "assistant"}, "finish_reason": nil}}})
-		output := strings.Builder{}
-		success := true
-		if functionTools {
-			text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil, callLog)
-			output.WriteString(text)
-			calls := protocol.ParseToolCalls(text)
-			if err != nil {
-				success = false
-				emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
-			} else {
-				delta := gin.H{"content": protocol.VisibleToolText(text)}
-				if len(calls) > 0 {
-					delta["tool_calls"] = openAIToolCalls(calls)
-				}
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}})
-				reason := "stop"
-				if len(calls) > 0 {
-					reason = "tool_calls"
-				}
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": reason}}})
-			}
-		} else {
-			_, err := h.service.Text(c.Request.Context(), model, messages, effort, search, func(delta string) error {
-				output.WriteString(delta)
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"content": delta}, "finish_reason": nil}}})
-				return nil
-			}, callLog)
-			if err != nil {
-				success = false
-				emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
-			} else {
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}})
-			}
-		}
-		if includeUsage {
-			emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{}, "usage": service.CompletionUsage(messages, output.String(), model)})
-		}
-		if success && !search {
-			h.service.StoreProtocol(cacheKey, true, events)
-		}
-		c.Writer.WriteString("data: [DONE]\n\n")
-		c.Writer.Flush()
-		return
-	}
-	var cached gin.H
-	if !search && h.service.CachedProtocol(cacheKey, false, &cached) {
-		c.JSON(http.StatusOK, cached)
-		callLog.Save("命中缓存", "success", nil)
+	cacheKey, hit := h.replayProtocol(c, callLog, "chat.completions", body, messages, stream, search)
+	if hit {
 		return
 	}
 	id, created := service.NewID("chatcmpl-"), time.Now().Unix()
+	if stream {
+		emit, finish := h.streamProtocol(c, cacheKey)
+		chunk := func(delta gin.H, reason any) {
+			choice := gin.H{"index": 0, "delta": delta, "finish_reason": reason}
+			emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{choice}})
+		}
+		chunk(gin.H{"role": "assistant"}, nil)
+		var onDelta func(string) error
+		if !functionTools {
+			onDelta = func(delta string) error { chunk(gin.H{"content": delta}, nil); return nil }
+		}
+		text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, onDelta, callLog)
+		if err != nil {
+			emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
+		} else {
+			reason := "stop"
+			if functionTools {
+				delta := gin.H{"content": protocol.VisibleToolText(text)}
+				if calls := protocol.ParseToolCalls(text); len(calls) > 0 {
+					delta["tool_calls"] = openAIToolCalls(calls)
+					reason = "tool_calls"
+				}
+				chunk(delta, nil)
+			}
+			chunk(gin.H{}, reason)
+		}
+		if includeUsage {
+			emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{}, "usage": service.CompletionUsage(messages, text, model)})
+		}
+		finish(err == nil)
+		return
+	}
 	text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil, callLog)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err)
@@ -190,10 +155,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 			message["annotations"] = items
 		}
 	}
-	if !search {
-		h.service.StoreProtocol(cacheKey, false, response)
-	}
-	c.JSON(http.StatusOK, response)
+	h.writeProtocolJSON(c, cacheKey, response)
 }
 
 func (h *AIHandler) responses(c *gin.Context) {
@@ -279,32 +241,17 @@ func (h *AIHandler) responses(c *gin.Context) {
 		c.JSON(http.StatusOK, response)
 		return
 	}
-	if !isImageGeneration && h.rejectOnTextReview(c, rawMessages, callLog) {
+	if h.rejectOnTextReview(c, rawMessages, callLog) {
 		return
 	}
-	cacheKey := h.service.ProtocolCacheKey("responses", body, messages, stream)
+	cacheKey, hit := h.replayProtocol(c, callLog, "responses", body, messages, stream, search)
+	if hit {
+		return
+	}
+	id, created := service.NewID("resp_"), time.Now().Unix()
 	if stream {
-		if !search {
-			var cached []gin.H
-			if h.service.CachedProtocol(cacheKey, true, &cached) {
-				startSSE(c)
-				for _, event := range cached {
-					writeSSE(c, event)
-				}
-				c.Writer.WriteString("data: [DONE]\n\n")
-				c.Writer.Flush()
-				callLog.Save("命中缓存", "success", nil)
-				return
-			}
-		}
-		id, created := service.NewID("resp_"), time.Now().Unix()
 		itemID := service.NewID("msg_")
-		startSSE(c)
-		events := []gin.H{}
-		emit := func(event gin.H) {
-			events = append(events, event)
-			writeSSE(c, event)
-		}
+		emit, finish := h.streamProtocol(c, cacheKey)
 		emit(responseCreated(id, model, created))
 		outputIndex := 0
 		searchID := ""
@@ -316,84 +263,69 @@ func (h *AIHandler) responses(c *gin.Context) {
 			emit(gin.H{"type": "response.web_search_call.searching", "output_index": 0, "item_id": searchID})
 			outputIndex = 1
 		}
-		text := strings.Builder{}
+		var onDelta func(string) error
 		if !functionTools {
 			emit(gin.H{"type": "response.output_item.added", "output_index": outputIndex, "item": textOutputItem("", itemID, "in_progress")})
-		}
-		var err error
-		if functionTools {
-			var value string
-			value, err = h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil, callLog)
-			text.WriteString(value)
-		} else {
-			_, err = h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, func(delta string) error {
-				text.WriteString(delta)
+			onDelta = func(delta string) error {
 				emit(gin.H{"type": "response.output_text.delta", "item_id": itemID, "output_index": outputIndex, "content_index": 0, "delta": delta})
 				return nil
-			}, callLog)
+			}
 		}
+		text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, onDelta, callLog)
 		if err != nil {
 			emit(gin.H{"type": "error", "error": gin.H{"message": err.Error()}})
-		} else {
-			response := responseObject(id, model, created, text.String(), messages)
-			items := response["output"].([]any)
-			if search {
-				query := protocol.SearchQuery(messages)
-				searchItem := webSearchItem(query, searchID, "completed")
-				emit(gin.H{"type": "response.web_search_call.completed", "output_index": 0, "item_id": searchID})
-				emit(gin.H{"type": "response.output_item.done", "output_index": 0, "item": searchItem})
-				messageItem := textOutputItem(text.String(), itemID, "completed")
-				emit(gin.H{"type": "response.output_text.done", "item_id": itemID, "output_index": 1, "content_index": 0, "text": text.String()})
-				emit(gin.H{"type": "response.output_item.done", "output_index": 1, "item": messageItem})
-				items = []any{searchItem, messageItem}
-				response = completedResponse(id, model, created, items, responseUsage(messages, text.String(), model), false)
-			} else if functionTools && len(protocol.ParseToolCalls(text.String())) > 0 {
-				for index, item := range items {
-					emit(gin.H{"type": "response.output_item.done", "output_index": index, "item": item})
-				}
-			} else {
-				if functionTools {
-					emit(gin.H{"type": "response.output_item.added", "output_index": 0, "item": textOutputItem("", itemID, "in_progress")})
-					if text.Len() > 0 {
-						emit(gin.H{"type": "response.output_text.delta", "item_id": itemID, "output_index": 0, "content_index": 0, "delta": text.String()})
-					}
-				}
-				emit(gin.H{"type": "response.output_text.done", "item_id": itemID, "output_index": 0, "content_index": 0, "text": text.String()})
-				item := textOutputItem(text.String(), itemID, "completed")
-				emit(gin.H{"type": "response.output_item.done", "output_index": 0, "item": item})
-				response = completedResponse(id, model, created, []any{item}, responseUsage(messages, text.String(), model), false)
-			}
-			emit(gin.H{"type": "response.completed", "response": response})
-			if !search {
-				h.service.StoreProtocol(cacheKey, true, events)
-			}
-		}
-		c.Writer.WriteString("data: [DONE]\n\n")
-		c.Writer.Flush()
-		return
-	}
-	if !search {
-		var cached gin.H
-		if h.service.CachedProtocol(cacheKey, false, &cached) {
-			c.JSON(http.StatusOK, cached)
-			callLog.Save("命中缓存", "success", nil)
+			finish(false)
 			return
 		}
+		var items []any
+		if functionTools {
+			items = functionOutput(text)
+		}
+		parallel := len(items) > 0
+		if parallel {
+			for index, item := range items {
+				emit(gin.H{"type": "response.output_item.done", "output_index": index, "item": item})
+			}
+		} else {
+			if search {
+				searchItem := webSearchItem(protocol.SearchQuery(messages), searchID, "completed")
+				emit(gin.H{"type": "response.web_search_call.completed", "output_index": 0, "item_id": searchID})
+				emit(gin.H{"type": "response.output_item.done", "output_index": 0, "item": searchItem})
+				items = append(items, searchItem)
+			}
+			if functionTools {
+				emit(gin.H{"type": "response.output_item.added", "output_index": 0, "item": textOutputItem("", itemID, "in_progress")})
+				if text != "" {
+					emit(gin.H{"type": "response.output_text.delta", "item_id": itemID, "output_index": 0, "content_index": 0, "delta": text})
+				}
+			}
+			emit(gin.H{"type": "response.output_text.done", "item_id": itemID, "output_index": outputIndex, "content_index": 0, "text": text})
+			item := textOutputItem(text, itemID, "completed")
+			emit(gin.H{"type": "response.output_item.done", "output_index": outputIndex, "item": item})
+			items = append(items, item)
+		}
+		response := completedResponse(id, model, created, items, responseUsage(messages, text, model), parallel)
+		emit(gin.H{"type": "response.completed", "response": response})
+		finish(true)
+		return
 	}
-	id, created := service.NewID("resp_"), time.Now().Unix()
 	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil, callLog)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err)
 		return
 	}
-	response := responseObject(id, model, created, text, messages)
+	var items []any
+	parallel := false
 	if search {
-		query := protocol.SearchQuery(messages)
-		response = completedResponse(id, model, created, []any{webSearchItem(query, service.NewID("ws_"), "completed"), textOutputItem(text, service.NewID("msg_"), "completed")}, responseUsage(messages, text, model), false)
+		items = []any{webSearchItem(protocol.SearchQuery(messages), service.NewID("ws_"), "completed"), textOutputItem(text, service.NewID("msg_"), "completed")}
 	} else {
-		h.service.StoreProtocol(cacheKey, false, response)
+		items = functionOutput(text)
+		parallel = len(items) > 0
+		if !parallel {
+			items = []any{textOutputItem(text, id+"_message", "completed")}
+		}
 	}
-	c.JSON(http.StatusOK, response)
+	h.writeProtocolJSON(c, cacheKey, completedResponse(id, model, created, items, responseUsage(messages, text, model), parallel))
 }
 
 func (h *AIHandler) messages(c *gin.Context) {
@@ -455,9 +387,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 			return
 		}
 		writeAnthropic(c, "content_block_start", gin.H{"type": "content_block_start", "index": 0, "content_block": gin.H{"type": "text", "text": ""}})
-		output := strings.Builder{}
-		_, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), false, func(delta string) error {
-			output.WriteString(delta)
+		output, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), false, func(delta string) error {
 			writeAnthropic(c, "content_block_delta", gin.H{"type": "content_block_delta", "index": 0, "delta": gin.H{"type": "text_delta", "text": delta}})
 			return nil
 		}, callLog)
@@ -465,7 +395,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 			writeAnthropic(c, "error", gin.H{"type": "error", "error": gin.H{"type": "upstream_error", "message": err.Error()}})
 		} else {
 			writeAnthropic(c, "content_block_stop", gin.H{"type": "content_block_stop", "index": 0})
-			writeAnthropic(c, "message_delta", gin.H{"type": "message_delta", "delta": gin.H{"stop_reason": "end_turn", "stop_sequence": nil}, "usage": gin.H{"output_tokens": service.CountTextTokens(output.String(), model)}})
+			writeAnthropic(c, "message_delta", gin.H{"type": "message_delta", "delta": gin.H{"stop_reason": "end_turn", "stop_sequence": nil}, "usage": gin.H{"output_tokens": service.CountTextTokens(output, model)}})
 			writeAnthropic(c, "message_stop", gin.H{"type": "message_stop"})
 		}
 		return
@@ -708,19 +638,15 @@ func thinkingEffort(body map[string]any) string {
 	}
 	return ""
 }
-func responseObject(id string, model string, created int64, text string, messages []map[string]any) gin.H {
-	output := []any{}
-	calls := protocol.ParseToolCalls(text)
-	if len(calls) > 0 {
-		for _, call := range calls {
-			arguments, _ := json.Marshal(call.Arguments)
-			output = append(output, gin.H{"type": "function_call", "id": service.NewID("fc_"), "call_id": service.NewID("call_"), "name": call.Name, "arguments": string(arguments), "status": "completed"})
-		}
-	} else {
-		output = append(output, gin.H{"id": id + "_message", "type": "message", "status": "completed", "role": "assistant", "content": []any{gin.H{"type": "output_text", "text": text, "annotations": []any{}}}})
+func functionOutput(text string) []any {
+	var output []any
+	for _, call := range protocol.ParseToolCalls(text) {
+		arguments, _ := json.Marshal(call.Arguments)
+		output = append(output, gin.H{"type": "function_call", "id": service.NewID("fc_"), "call_id": service.NewID("call_"), "name": call.Name, "arguments": string(arguments), "status": "completed"})
 	}
-	return gin.H{"id": id, "object": "response", "created_at": created, "status": "completed", "error": nil, "incomplete_details": nil, "model": model, "output": output, "parallel_tool_calls": len(calls) > 0, "usage": service.TokenUsage(service.CountMessageTextTokens(messages, model), service.CountMessageImageTokens(messages), service.CountTextTokens(text, model), 0)}
+	return output
 }
+
 func responseCreated(id string, model string, created int64) gin.H {
 	return gin.H{"type": "response.created", "response": gin.H{"id": id, "object": "response", "created_at": created, "status": "in_progress", "error": nil, "incomplete_details": nil, "model": model, "output": []any{}, "parallel_tool_calls": false}}
 }
@@ -736,6 +662,70 @@ func webSearchItem(query string, id string, status string) gin.H {
 func responseUsage(messages []map[string]any, text string, model string) map[string]any {
 	return service.TokenUsage(service.CountMessageTextTokens(messages, model), service.CountMessageImageTokens(messages), service.CountTextTokens(text, model), 0)
 }
+
+func (h *AIHandler) replayProtocol(c *gin.Context, log *service.CallLog, name string, body map[string]any, messages []map[string]any, stream, search bool) (string, bool) {
+	if search || !h.service.ProtocolCacheEnabled(stream) {
+		return "", false
+	}
+	key := h.service.ProtocolCacheKey(name, body, messages, stream)
+	data, hit := h.service.CachedProtocol(key)
+	if !hit {
+		return key, false
+	}
+	if stream {
+		startSSE(c)
+		for frame := range strings.SplitAfterSeq(data, "\n\n") {
+			if frame != "" {
+				c.Writer.WriteString(frame)
+				c.Writer.Flush()
+			}
+		}
+	} else {
+		c.Data(http.StatusOK, "application/json; charset=utf-8", []byte(data))
+	}
+	log.Save("命中缓存", "success", nil)
+	return key, true
+}
+
+func (h *AIHandler) writeProtocolJSON(c *gin.Context, key string, response gin.H) {
+	if key == "" {
+		c.JSON(http.StatusOK, response)
+		return
+	}
+	data, err := json.Marshal(response)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	h.service.StoreProtocol(key, false, string(data))
+	c.Data(http.StatusOK, "application/json; charset=utf-8", data)
+}
+
+// Only build the replay buffer when caching is enabled. Never cache a partial stream.
+func (h *AIHandler) streamProtocol(c *gin.Context, key string) (emit func(gin.H), finish func(bool)) {
+	startSSE(c)
+	var frames strings.Builder
+	emit = func(event gin.H) {
+		frame := writeSSE(c, event)
+		if frame == "" {
+			key = ""
+		}
+		if key != "" {
+			frames.WriteString(frame)
+		}
+	}
+	finish = func(success bool) {
+		const done = "data: [DONE]\n\n"
+		if success && key != "" {
+			frames.WriteString(done)
+			h.service.StoreProtocol(key, true, frames.String())
+		}
+		c.Writer.WriteString(done)
+		c.Writer.Flush()
+	}
+	return emit, finish
+}
+
 func startSSE(c *gin.Context) {
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
@@ -744,10 +734,17 @@ func startSSE(c *gin.Context) {
 	c.Writer.WriteString(": stream-open\n\n")
 	c.Writer.Flush()
 }
-func writeSSE(c *gin.Context, value any) {
-	data, _ := json.Marshal(value)
-	c.Writer.WriteString("data: " + string(data) + "\n\n")
+func writeSSE(c *gin.Context, value any) string {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	frame := "data: " + string(data) + "\n\n"
+	if _, err := c.Writer.WriteString(frame); err != nil {
+		return ""
+	}
 	c.Writer.Flush()
+	return frame
 }
 func writeAnthropic(c *gin.Context, event string, value any) {
 	data, _ := json.Marshal(value)
@@ -1105,9 +1102,7 @@ func (h *AIHandler) rejectOnTextReview(c *gin.Context, messages []map[string]any
 	if err == nil {
 		return false
 	}
-	if callLog != nil {
-		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
-	}
+	callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 	status := http.StatusBadRequest
 	var reviewErr *service.ReviewError
 	if errors.As(err, &reviewErr) && reviewErr.Status != 0 {

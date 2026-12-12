@@ -3,9 +3,12 @@ package service
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/quick"
 	"time"
 
+	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/repository"
 )
 
@@ -51,6 +54,88 @@ func TestCallLogUsesRFC3339Timestamps(t *testing.T) {
 		stamp, _ := event["time"].(string)
 		if _, err := time.Parse(time.RFC3339, stamp); err != nil {
 			t.Fatalf("events[%d].time = %q is not RFC3339: %v", i, stamp, err)
+		}
+	}
+}
+
+func TestTextCancellationFinalizesLog(t *testing.T) {
+	repo, err := repository.Open("sqlite:///" + filepath.Join(t.TempDir(), "logs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	logs := NewLogService(repo)
+	cfg := &config.Config{DefaultModel: "auto"}
+	accounts := NewAccountService(repo, NewProxyService(cfg))
+	ai := NewAIService(accounts, NewCatalogService(accounts, nil, cfg), nil, logs, nil, cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, model := range []string{"auto", "custom"} {
+		for _, search := range []bool{true, false} {
+			call := logs.NewCallLog(Identity{}, "/v1/responses", model, "test", "", time.Now())
+			_, err := ai.Text(ctx, model, nil, "", search, nil, call)
+			if err == nil || !call.finished || call.detail["status"] != "failed" || call.detail["ended_at"] == nil {
+				t.Fatalf("model=%q search=%v err=%v stage=%v", model, search, err, call.detail["stage"])
+			}
+			if _, err := ai.Text(ctx, model, nil, "", search, nil, nil); err == nil {
+				t.Fatal("expected cancellation without log")
+			}
+			call.Save("late", "success", nil)
+			if call.detail["status"] != "failed" {
+				t.Fatal("terminal status changed")
+			}
+		}
+	}
+}
+
+func TestLogPrefixAndTerminalState(t *testing.T) {
+	prop := func(size uint16, steps []byte) bool {
+		text := strings.Repeat("猫🌳a", int(size)%500)
+		want := []rune(text)
+		if len(want) > 1000 {
+			want = append(want[:999], '…')
+		}
+		if requestPreview(text) != string(want) {
+			return false
+		}
+		call := &CallLog{started: time.Now(), detail: map[string]any{}}
+		events := 0
+		terminal := ""
+		for _, step := range steps {
+			switch step % 4 {
+			case 0:
+				call.Add("progress", nil)
+			case 1:
+				call.Update(map[string]any{"model": "m"})
+			case 2:
+				call.Save("ok", "success", nil)
+			case 3:
+				call.Save("error", "failed", nil)
+			}
+			if terminal == "" {
+				if step%4 != 1 {
+					events++
+				}
+				if step%4 == 2 {
+					terminal = "success"
+				}
+				if step%4 == 3 {
+					terminal = "failed"
+				}
+			}
+			if len(call.events) != events || call.finished != (terminal != "") || call.finished && call.detail["status"] != terminal {
+				return false
+			}
+		}
+		return true
+	}
+	if err := quick.Check(prop, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{999, 1000, 1001} {
+		text := strings.Repeat("猫", n)
+		if requestPreview(text) != text && n <= 1000 || n == 1001 && requestPreview(text) != strings.Repeat("猫", 999)+"…" {
+			t.Fatal(n)
 		}
 	}
 }

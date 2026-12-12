@@ -20,7 +20,7 @@ func NewScheduler(accounts *AccountService, images *ImageService, tasks *TaskSer
 }
 func (s *Scheduler) Run(ctx context.Context) { go s.refreshAccounts(ctx); go s.cleanupImages(ctx) }
 func (s *Scheduler) refreshAccounts(ctx context.Context) {
-	ticker := time.NewTicker(time.Duration(s.config.Account.RefreshIntervalMinute) * time.Minute)
+	ticker := time.NewTicker(time.Duration(s.config.Snapshot().Account.RefreshIntervalMinute) * time.Minute)
 	defer ticker.Stop()
 	for {
 		s.accounts.RefreshScheduled(ctx)
@@ -35,10 +35,11 @@ func (s *Scheduler) cleanupImages(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
 	for {
+		image := s.config.Snapshot().Image
 		s.images.CleanupExpired(ctx)
-		s.images.Cleanup(ctx, int64(s.config.Image.MinFreeMB), false)
+		s.images.Cleanup(ctx, int64(image.MinFreeMB), false)
 		s.tasks.CleanupExpired(ctx)
-		s.logs.CleanupExpired(ctx, time.Now().AddDate(0, 0, -s.config.Image.RetentionDays))
+		s.logs.CleanupExpired(ctx, time.Now().AddDate(0, 0, -image.RetentionDays))
 		select {
 		case <-ctx.Done():
 			return

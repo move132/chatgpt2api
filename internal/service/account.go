@@ -144,7 +144,7 @@ func (s *AccountService) RecordTextError(ctx context.Context, token string, err 
 func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans []string) (string, error) {
 	attempted := map[string]bool{}
 	for attempts := 0; attempts < 20; {
-		concurrency := max(1, s.proxy.config.Image.AccountConcurrency)
+		concurrency := max(1, s.proxy.config.Snapshot().Image.AccountConcurrency)
 		selected, acquired, err := s.repo.AcquireImageAccount(ctx, routes, plans, concurrency, attempted)
 		if err != nil {
 			return "", err
@@ -170,7 +170,13 @@ func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans 
 		if err == nil && account.Status == "正常" && account.Quota > 0 && (account.IsCodex || slices.Contains(routes, "web")) && (len(plans) == 0 || slices.Contains(plans, account.Type)) {
 			return account.AccessToken, nil
 		}
-		s.repo.ReleaseImageAccountByID(ctx, selected.ID)
+		// 取消请求时仍须归还已领取的名额，否则账号会一直满载。
+		if err := s.repo.ReleaseImageAccountByID(context.WithoutCancel(ctx), selected.ID); err != nil {
+			return "", err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 	}
 	return "", fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted))
 }
@@ -397,7 +403,7 @@ func (s *AccountService) recordRefreshError(ctx context.Context, token string, m
 }
 
 func (s *AccountService) RemoveInvalid(ctx context.Context, token string) {
-	if s.proxy.config.Account.AutoRemoveInvalid {
+	if s.proxy.config.Snapshot().Account.AutoRemoveInvalid {
 		s.Delete(ctx, []string{token})
 		return
 	}

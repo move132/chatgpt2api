@@ -1,10 +1,9 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -16,30 +15,31 @@ import (
 )
 
 type Config struct {
-	APIKey         string           `yaml:"api-key" json:"-"`
-	DatabaseURL    string           `yaml:"-" json:"-"`
-	BaseURL        string           `yaml:"base_url" json:"base_url"`
-	Proxy          string           `yaml:"proxy" json:"proxy"`
-	SystemPrompt   string           `yaml:"global_system_prompt" json:"global_system_prompt"`
-	DefaultModel   string           `yaml:"default_upstream_model_name" json:"default_upstream_model_name"`
-	ThinkingEffort string           `yaml:"default_thinking_effort" json:"default_thinking_effort"`
-	ImageModelName string           `yaml:"image_model_name" json:"image_model_name"`
+	APIKey                 string           `yaml:"api-key" json:"-"`
+	DatabaseURL            string           `yaml:"-" json:"-"`
+	BaseURL                string           `yaml:"base_url" json:"base_url"`
+	Proxy                  string           `yaml:"proxy" json:"proxy"`
+	SystemPrompt           string           `yaml:"global_system_prompt" json:"global_system_prompt"`
+	DefaultModel           string           `yaml:"default_upstream_model_name" json:"default_upstream_model_name"`
+	ThinkingEffort         string           `yaml:"default_thinking_effort" json:"default_thinking_effort"`
+	ImageModelName         string           `yaml:"image_model_name" json:"image_model_name"`
 	Telegram               TelegramSettings `yaml:"telegram" json:"telegram"`
 	SensitiveWordsEnabled  bool             `yaml:"sensitive_words_enabled" json:"sensitive_words_enabled"`
 	SensitiveWords         []string         `yaml:"sensitive_words" json:"sensitive_words"`
 	SensitiveWordMatchMode string           `yaml:"sensitive_word_match_mode" json:"sensitive_word_match_mode"`
 	AIReview               AIReviewSettings `yaml:"ai_review" json:"ai_review"`
-	Account        AccountSettings  `yaml:"account" json:"account"`
-	Image          ImageSettings    `yaml:"image" json:"image"`
-	ProxyRuntime   ProxyRuntime     `yaml:"proxy_runtime" json:"proxy_runtime"`
-	Cache          CacheSettings    `yaml:"chat_completion_cache" json:"chat_completion_cache"`
-	MaxUploadMB    int64            `yaml:"max_upload_mb" json:"max_upload_mb"`
-	Port           string           `yaml:"-" json:"-"`
-	Bind           string           `yaml:"-" json:"-"`
-	Version        string           `yaml:"-" json:"-"`
-	path           string
-	raw            map[string]any
-	mu             sync.RWMutex
+	Account                AccountSettings  `yaml:"account" json:"account"`
+	Image                  ImageSettings    `yaml:"image" json:"image"`
+	ProxyRuntime           ProxyRuntime     `yaml:"proxy_runtime" json:"proxy_runtime"`
+	Cache                  CacheSettings    `yaml:"chat_completion_cache" json:"chat_completion_cache"`
+	MaxUploadMB            int64            `yaml:"max_upload_mb" json:"max_upload_mb"`
+	Port                   string           `yaml:"-" json:"-"`
+	Bind                   string           `yaml:"-" json:"-"`
+	Version                string           `yaml:"-" json:"-"`
+	path                   string
+	raw                    map[string]any
+	exactWords             map[string]string
+	mu                     sync.RWMutex
 }
 
 // 未配置对外生图模型名称时使用的名称
@@ -128,23 +128,11 @@ func Load(path string) (*Config, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, SensitiveWords: []string{}, SensitiveWordMatchMode: SensitiveWordMatchFuzzy, AIReview: AIReviewSettings{Scope: "image", FailOpen: true}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: false}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
-	if len(data) > 0 {
-		if err := yaml.Unmarshal(data, cfg); err != nil {
-			return nil, err
-		}
-		if err := yaml.Unmarshal(data, &cfg.raw); err != nil {
-			return nil, err
-		}
+	cfg, err := decodeSettings(data)
+	if err != nil {
+		return nil, err
 	}
-	if cfg.ImageModelName == "" {
-		cfg.ImageModelName = defaultImageModelName
-	}
-	cfg.Telegram = resolveTelegramSettings(cfg.Telegram, cfg.raw)
-	cfg.SensitiveWords = normalizeSensitiveWords(cfg.SensitiveWords)
-	cfg.SensitiveWordsEnabled = resolveSensitiveWordsEnabled(cfg.SensitiveWordsEnabled, cfg.SensitiveWords, cfg.raw)
-	cfg.SensitiveWordMatchMode = NormalizeSensitiveWordMatchMode(cfg.SensitiveWordMatchMode)
-	cfg.AIReview = resolveAIReviewSettings(cfg.AIReview, cfg.raw)
+	cfg.path = path
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	if cfg.DatabaseURL == "" {
 		cfg.DatabaseURL = "sqlite:///" + filepath.Join("data", "chatgpt2api.db")
@@ -172,31 +160,55 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-func normalizeSensitiveWords(words []string) []string {
-	seen := make(map[string]struct{}, len(words))
-	result := make([]string, 0, len(words))
-	for _, word := range words {
-		word = strings.TrimSpace(word)
-		if word == "" {
-			continue
-		}
-		key := strings.ToLower(word)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		result = append(result, word)
+func decodeSettings(data []byte) (*Config, error) {
+	cfg := &Config{
+		DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50,
+		Port: "3000", Version: "0.0.0", raw: map[string]any{},
+		AIReview: AIReviewSettings{Scope: "image", FailOpen: true},
+		Account:  AccountSettings{RefreshIntervalMinute: 5},
+		Image: ImageSettings{
+			RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10,
+			AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6",
+			MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"},
+		},
+		Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true},
 	}
-	return result
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, err
+	}
+	if err := yaml.Unmarshal(data, &cfg.raw); err != nil {
+		return nil, err
+	}
+	if cfg.ImageModelName == "" {
+		cfg.ImageModelName = defaultImageModelName
+	}
+	cfg.Telegram = resolveTelegramSettings(cfg.Telegram, cfg.raw)
+	cfg.prepareSensitiveWords()
+	review := &cfg.AIReview
+	review.BaseURL = strings.TrimSpace(review.BaseURL)
+	review.Model = strings.TrimSpace(review.Model)
+	review.APIKey = strings.TrimSpace(review.APIKey)
+	review.Prompt = strings.TrimSpace(review.Prompt)
+	review.Scope = normalizeAIReviewScope(review.Scope)
+	return cfg, nil
 }
 
-func resolveSensitiveWordsEnabled(base bool, words []string, raw map[string]any) bool {
-	if raw != nil {
-		if _, exists := raw["sensitive_words_enabled"]; exists {
-			return base
+func (c *Config) prepareSensitiveWords() {
+	words := make([]string, 0, len(c.SensitiveWords))
+	c.exactWords = make(map[string]string, len(c.SensitiveWords))
+	for _, word := range c.SensitiveWords {
+		word = strings.TrimSpace(word)
+		key := strings.ToLower(word)
+		if word != "" && c.exactWords[key] == "" {
+			c.exactWords[key] = word
+			words = append(words, word)
 		}
 	}
-	return len(words) > 0
+	c.SensitiveWords = words
+	c.SensitiveWordMatchMode = NormalizeSensitiveWordMatchMode(c.SensitiveWordMatchMode)
+	if _, explicit := c.raw["sensitive_words_enabled"]; !explicit {
+		c.SensitiveWordsEnabled = len(words) > 0
+	}
 }
 
 func NormalizeSensitiveWordMatchMode(mode string) string {
@@ -209,24 +221,15 @@ func NormalizeSensitiveWordMatchMode(mode string) string {
 }
 
 func MatchSensitiveWord(prompt string, words []string, mode ...string) string {
-	prompt = strings.TrimSpace(prompt)
+	prompt = strings.ToLower(strings.TrimSpace(prompt))
 	if prompt == "" {
 		return ""
 	}
-	matchMode := SensitiveWordMatchFuzzy
-	if len(mode) > 0 {
-		matchMode = NormalizeSensitiveWordMatchMode(mode[0])
-	}
-	lowerPrompt := strings.ToLower(prompt)
-	for _, word := range normalizeSensitiveWords(words) {
-		lowerWord := strings.ToLower(word)
-		if matchMode == SensitiveWordMatchExact {
-			if lowerPrompt == lowerWord {
-				return word
-			}
-			continue
-		}
-		if strings.Contains(lowerPrompt, lowerWord) {
+	exact := len(mode) > 0 && NormalizeSensitiveWordMatchMode(mode[0]) == SensitiveWordMatchExact
+	for _, word := range words {
+		word = strings.TrimSpace(word)
+		lower := strings.ToLower(word)
+		if lower != "" && (lower == prompt || !exact && strings.Contains(prompt, lower)) {
 			return word
 		}
 	}
@@ -237,74 +240,32 @@ func formatScalarString(value any) string {
 	switch v := value.(type) {
 	case nil:
 		return ""
-	case string:
-		return strings.TrimSpace(v)
-	case json.Number:
-		return strings.TrimSpace(v.String())
-	case int:
-		return strconv.Itoa(v)
-	case int64:
-		return strconv.FormatInt(v, 10)
-	case uint64:
-		return strconv.FormatUint(v, 10)
 	case float64:
-		if math.Trunc(v) == v && !math.IsInf(v, 0) && !math.IsNaN(v) {
-			return strconv.FormatInt(int64(v), 10)
-		}
-		return strings.TrimSpace(strconv.FormatFloat(v, 'f', -1, 64))
+		return strconv.FormatFloat(v, 'f', -1, 64)
 	default:
 		return strings.TrimSpace(fmt.Sprint(v))
 	}
 }
 
+func firstSetting(values ...any) string {
+	for _, v := range values {
+		if text := formatScalarString(v); text != "" {
+			return text
+		}
+	}
+	return ""
+}
+
 func resolveTelegramSettings(base TelegramSettings, raw map[string]any) TelegramSettings {
 	result := TelegramSettings{
-		BotToken: strings.TrimSpace(base.BotToken),
-		ChatID:   strings.TrimSpace(base.ChatID),
-	}
-	if result.BotToken == "" {
-		for _, key := range []string{"bot_token", "telegram_bot_token"} {
-			if value := formatScalarString(raw[key]); value != "" {
-				result.BotToken = value
-				break
-			}
-		}
-	}
-	if result.ChatID == "" {
-		for _, key := range []string{"chat_id", "telegram_chat_id"} {
-			if value := formatScalarString(raw[key]); value != "" {
-				result.ChatID = value
-				break
-			}
-		}
+		BotToken: firstSetting(base.BotToken, raw["bot_token"], raw["telegram_bot_token"]),
+		ChatID:   firstSetting(base.ChatID, raw["chat_id"], raw["telegram_chat_id"]),
 	}
 	if value := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")); value != "" {
 		result.BotToken = value
 	}
 	if value := strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")); value != "" {
 		result.ChatID = value
-	}
-	return result
-}
-
-func resolveAIReviewSettings(base AIReviewSettings, raw map[string]any) AIReviewSettings {
-	result := AIReviewSettings{
-		Enabled:      base.Enabled,
-		BaseURL:      strings.TrimSpace(base.BaseURL),
-		APIKey:       strings.TrimSpace(base.APIKey),
-		Model:        strings.TrimSpace(base.Model),
-		Prompt:       strings.TrimSpace(base.Prompt),
-		Scope:        normalizeAIReviewScope(base.Scope),
-		ReviewImages: base.ReviewImages,
-		FailOpen:     base.FailOpen,
-	}
-	section, _ := raw["ai_review"].(map[string]any)
-	if section == nil {
-		result.FailOpen = true
-		return result
-	}
-	if _, exists := section["fail_open"]; !exists {
-		result.FailOpen = true
 	}
 	return result
 }
@@ -316,6 +277,30 @@ func normalizeAIReviewScope(scope string) string {
 	default:
 		return "image"
 	}
+}
+
+// RuntimeSettings 只包含值类型。请求在同一次读取中取得相关字段，避免热更新时混用两版设置。
+type RuntimeSettings struct {
+	BaseURL, Proxy, SystemPrompt, DefaultModel, ThinkingEffort, ImageModelName string
+	Account                                                                    AccountSettings
+	Image                                                                      ImageSettings
+	ProxyRuntime                                                               ProxyRuntime
+	Cache                                                                      CacheSettings
+	MaxUploadMB                                                                int64
+}
+
+func (c *Config) Snapshot() RuntimeSettings {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return RuntimeSettings{
+		BaseURL: c.BaseURL, Proxy: c.Proxy, SystemPrompt: c.SystemPrompt, DefaultModel: c.DefaultModel,
+		ThinkingEffort: c.ThinkingEffort, ImageModelName: c.ImageModelName, Account: c.Account,
+		Image: c.Image, ProxyRuntime: c.ProxyRuntime, Cache: c.Cache, MaxUploadMB: c.MaxUploadMB,
+	}
+}
+
+func (c CacheSettings) EnabledFor(stream bool) bool {
+	return c.Enabled && c.TTLSeconds > 0 && (!stream || c.StreamCache)
 }
 
 func (c *Config) AIReviewSettings() AIReviewSettings {
@@ -351,249 +336,164 @@ func (c *Config) TelegramSettings() TelegramSettings {
 	return c.Telegram
 }
 
-func (c *Config) SensitiveWordList() []string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return append([]string(nil), c.SensitiveWords...)
-}
-
 func (c *Config) SensitiveWordMatchModeValue() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return NormalizeSensitiveWordMatchMode(c.SensitiveWordMatchMode)
 }
 
-func (c *Config) SensitiveWordsEnabledValue() bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.SensitiveWordsEnabled
-}
-
 func (c *Config) MatchSensitiveWord(prompt string) string {
 	c.mu.RLock()
-	enabled := c.SensitiveWordsEnabled
-	words := append([]string(nil), c.SensitiveWords...)
-	mode := c.SensitiveWordMatchMode
+	enabled, mode, words, index := c.SensitiveWordsEnabled, c.SensitiveWordMatchMode, c.SensitiveWords, c.exactWords
 	c.mu.RUnlock()
 	if !enabled {
 		return ""
 	}
+	if mode == SensitiveWordMatchExact && index != nil {
+		return index[strings.ToLower(strings.TrimSpace(prompt))]
+	}
 	return MatchSensitiveWord(prompt, words, mode)
+}
+
+func section(value any) map[string]any {
+	fields, _ := value.(map[string]any)
+	result := make(map[string]any, len(fields))
+	maps.Copy(result, fields)
+	return result
+}
+
+func updatedSecret(current string, fields map[string]any, key string) string {
+	if fields["clear_"+key] == true {
+		return ""
+	}
+	return firstSetting(fields[key], current)
+}
+
+// 按字段合并本次提交的嵌套值、旧版别名和已保存值。环境变量只在加载时覆盖。
+func patchTelegram(raw, patch map[string]any) {
+	prev, _ := raw["telegram"].(map[string]any)
+	fields, _ := patch["telegram"].(map[string]any)
+	token := firstSetting(patch["bot_token"], patch["telegram_bot_token"], prev["bot_token"], raw["bot_token"], raw["telegram_bot_token"])
+	chat := firstSetting(patch["chat_id"], patch["telegram_chat_id"], prev["chat_id"], raw["chat_id"], raw["telegram_chat_id"])
+	if v, ok := fields["chat_id"]; ok {
+		chat = formatScalarString(v)
+	}
+	raw["telegram"] = TelegramSettings{BotToken: updatedSecret(token, fields, "bot_token"), ChatID: chat}
+	for _, key := range []string{"bot_token", "telegram_bot_token", "chat_id", "telegram_chat_id"} {
+		delete(raw, key)
+	}
+}
+
+func updateReview(review AIReviewSettings, fields map[string]any) AIReviewSettings {
+	review.APIKey = updatedSecret(review.APIKey, fields, "api_key")
+	for key, target := range map[string]*bool{"enabled": &review.Enabled, "review_images": &review.ReviewImages, "fail_open": &review.FailOpen} {
+		if v, ok := fields[key].(bool); ok {
+			*target = v
+		}
+	}
+	for key, target := range map[string]*string{"base_url": &review.BaseURL, "model": &review.Model, "scope": &review.Scope} {
+		if v, ok := fields[key]; ok {
+			*target = formatScalarString(v)
+		}
+	}
+	if v, ok := fields["prompt"]; ok {
+		if prompt, valid := v.(string); valid || v == nil {
+			review.Prompt = strings.TrimSpace(prompt)
+		}
+	}
+	review.Scope = normalizeAIReviewScope(review.Scope)
+	return review
+}
+
+// 只在副本上合并补丁。调用方和运行中的配置都不能看到未通过校验的值。
+func (c *Config) patchedSettings(values map[string]any) map[string]any {
+	raw := section(c.raw)
+	image, account := section(raw["image"]), section(raw["account"])
+	raw["image"], raw["account"] = image, account
+	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
+	accountFields := map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "remove_conversation_after_result": "remove_conversation_after_result"}
+	telegramChanged := false
+	for key, value := range values {
+		if field, ok := imageFields[key]; ok {
+			image[field] = value
+			continue
+		}
+		if field, ok := accountFields[key]; ok {
+			account[field] = value
+			continue
+		}
+		fields, _ := value.(map[string]any)
+		switch key {
+		case "api-key":
+			continue
+		case "telegram", "bot_token", "telegram_bot_token", "chat_id", "telegram_chat_id":
+			telegramChanged = true
+		case "ai_review":
+			raw[key] = updateReview(c.AIReview, fields)
+		case "sensitive_words_enabled":
+			if enabled, ok := value.(bool); ok {
+				raw[key] = enabled
+			}
+		case "sensitive_word_match_mode":
+			raw[key] = NormalizeSensitiveWordMatchMode(formatScalarString(value))
+		case "image_storage":
+			if fields != nil {
+				storage := section(fields)
+				if storage["webdav_password"] == nil || storage["webdav_password"] == "" {
+					storage["webdav_password"] = c.Image.Storage.WebDAVPassword
+				}
+				delete(storage, "has_webdav_password")
+				value = storage
+			}
+			image["storage"] = value
+		case "proxy_runtime":
+			raw[key] = preserveClearance(c.raw[key], copySetting(value))
+		default:
+			raw[key] = value
+		}
+	}
+	if telegramChanged {
+		patchTelegram(raw, values)
+	}
+	return raw
 }
 
 func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	image, _ := c.raw["image"].(map[string]any)
-	if image == nil {
-		image = map[string]any{}
+	data, err := yaml.Marshal(c.patchedSettings(values))
+	if err != nil {
+		return nil, err
 	}
-	account, _ := c.raw["account"].(map[string]any)
-	if account == nil {
-		account = map[string]any{}
-	}
-	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
-	accountFields := map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "remove_conversation_after_result": "remove_conversation_after_result"}
-	for field, key := range imageFields {
-		if value, ok := values[field]; ok {
-			image[key] = value
-			delete(values, field)
-		}
-	}
-	for field, key := range accountFields {
-		if value, ok := values[field]; ok {
-			account[key] = value
-			delete(values, field)
-		}
-	}
-	if value, ok := values["telegram"]; ok {
-		previous, _ := c.raw["telegram"].(map[string]any)
-		incoming, _ := value.(map[string]any)
-		next := map[string]any{}
-		if prevToken := formatScalarString(previous["bot_token"]); prevToken != "" {
-			next["bot_token"] = prevToken
-		} else {
-			next["bot_token"] = ""
-			for _, key := range []string{"bot_token", "telegram_bot_token"} {
-				if legacy := formatScalarString(c.raw[key]); legacy != "" {
-					next["bot_token"] = legacy
-					break
-				}
-			}
-		}
-		if prevChatID := formatScalarString(previous["chat_id"]); prevChatID != "" {
-			next["chat_id"] = prevChatID
-		} else {
-			next["chat_id"] = ""
-			for _, key := range []string{"chat_id", "telegram_chat_id"} {
-				if legacy := formatScalarString(c.raw[key]); legacy != "" {
-					next["chat_id"] = legacy
-					break
-				}
-			}
-		}
-		if incoming != nil {
-			if clearToken, _ := incoming["clear_bot_token"].(bool); clearToken {
-				next["bot_token"] = ""
-			} else if rawToken, exists := incoming["bot_token"]; exists && rawToken != nil {
-				if token := formatScalarString(rawToken); token != "" {
-					next["bot_token"] = token
-				}
-			}
-			if rawChatID, exists := incoming["chat_id"]; exists {
-				next["chat_id"] = formatScalarString(rawChatID)
-			}
-		}
-		c.raw["telegram"] = next
-		delete(c.raw, "bot_token")
-		delete(c.raw, "telegram_bot_token")
-		delete(c.raw, "chat_id")
-		delete(c.raw, "telegram_chat_id")
-		delete(values, "telegram")
-	}
-	if value, ok := values["sensitive_words_enabled"]; ok {
-		if enabled, ok := value.(bool); ok {
-			c.raw["sensitive_words_enabled"] = enabled
-		}
-		delete(values, "sensitive_words_enabled")
-	}
-	if value, ok := values["sensitive_word_match_mode"]; ok {
-		c.raw["sensitive_word_match_mode"] = NormalizeSensitiveWordMatchMode(formatScalarString(value))
-		delete(values, "sensitive_word_match_mode")
-	}
-	if value, ok := values["ai_review"]; ok {
-		previous, _ := c.raw["ai_review"].(map[string]any)
-		incoming, _ := value.(map[string]any)
-		next := map[string]any{
-			"enabled":       false,
-			"base_url":      "",
-			"api_key":       "",
-			"model":         "",
-			"prompt":        "",
-			"scope":         "image",
-			"review_images": false,
-			"fail_open":     true,
-		}
-		if previous != nil {
-			if enabled, ok := previous["enabled"].(bool); ok {
-				next["enabled"] = enabled
-			}
-			if baseURL := formatScalarString(previous["base_url"]); baseURL != "" {
-				next["base_url"] = baseURL
-			}
-			if apiKey := formatScalarString(previous["api_key"]); apiKey != "" {
-				next["api_key"] = apiKey
-			}
-			if model := formatScalarString(previous["model"]); model != "" {
-				next["model"] = model
-			}
-			if prompt, ok := previous["prompt"].(string); ok {
-				next["prompt"] = strings.TrimSpace(prompt)
-			}
-			if scope := formatScalarString(previous["scope"]); scope != "" {
-				next["scope"] = normalizeAIReviewScope(scope)
-			}
-			if reviewImages, ok := previous["review_images"].(bool); ok {
-				next["review_images"] = reviewImages
-			}
-			if failOpen, ok := previous["fail_open"].(bool); ok {
-				next["fail_open"] = failOpen
-			}
-		}
-		if incoming != nil {
-			if enabled, exists := incoming["enabled"]; exists {
-				if v, ok := enabled.(bool); ok {
-					next["enabled"] = v
-				}
-			}
-			if baseURL, exists := incoming["base_url"]; exists {
-				next["base_url"] = formatScalarString(baseURL)
-			}
-			if clearKey, _ := incoming["clear_api_key"].(bool); clearKey {
-				next["api_key"] = ""
-			} else if rawKey, exists := incoming["api_key"]; exists && rawKey != nil {
-				if apiKey := formatScalarString(rawKey); apiKey != "" {
-					next["api_key"] = apiKey
-				}
-			}
-			if model, exists := incoming["model"]; exists {
-				next["model"] = formatScalarString(model)
-			}
-			if prompt, exists := incoming["prompt"]; exists {
-				if v, ok := prompt.(string); ok {
-					next["prompt"] = strings.TrimSpace(v)
-				} else if prompt == nil {
-					next["prompt"] = ""
-				}
-			}
-			if scope, exists := incoming["scope"]; exists {
-				next["scope"] = normalizeAIReviewScope(formatScalarString(scope))
-			}
-			if reviewImages, exists := incoming["review_images"]; exists {
-				if v, ok := reviewImages.(bool); ok {
-					next["review_images"] = v
-				}
-			}
-			if failOpen, exists := incoming["fail_open"]; exists {
-				if v, ok := failOpen.(bool); ok {
-					next["fail_open"] = v
-				}
-			}
-		}
-		c.raw["ai_review"] = next
-		delete(values, "ai_review")
-	}
-	if value, ok := values["image_storage"]; ok {
-		if storage, ok := value.(map[string]any); ok {
-			previous, _ := image["storage"].(map[string]any)
-			if storage["webdav_password"] == nil || storage["webdav_password"] == "" {
-				storage["webdav_password"] = previous["webdav_password"]
-			}
-			delete(storage, "has_webdav_password")
-		}
-		image["storage"] = value
-		delete(values, "image_storage")
-	}
-	c.raw["image"], c.raw["account"] = image, account
-	for key, value := range values {
-		if key != "api-key" {
-			if key == "proxy_runtime" {
-				value = preserveClearance(c.raw[key], value)
-			}
-			c.raw[key] = value
-		}
-	}
-	data, err := yaml.Marshal(c.raw)
+	current, err := decodeSettings(data)
 	if err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(c.path, data, 0600); err != nil {
 		return nil, err
 	}
-	var current Config
-	if err := yaml.Unmarshal(data, &current); err != nil {
-		return nil, err
-	}
-	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache
-	c.ImageModelName = current.ImageModelName
-	c.Telegram = resolveTelegramSettings(current.Telegram, c.raw)
-	c.SensitiveWords = normalizeSensitiveWords(current.SensitiveWords)
-	c.SensitiveWordsEnabled = resolveSensitiveWordsEnabled(current.SensitiveWordsEnabled, c.SensitiveWords, c.raw)
-	c.SensitiveWordMatchMode = NormalizeSensitiveWordMatchMode(current.SensitiveWordMatchMode)
-	c.AIReview = resolveAIReviewSettings(current.AIReview, c.raw)
+	c.raw = current.raw
+	c.Proxy, c.BaseURL, c.SystemPrompt = current.Proxy, current.BaseURL, current.SystemPrompt
+	c.DefaultModel, c.ThinkingEffort, c.ImageModelName = current.DefaultModel, current.ThinkingEffort, current.ImageModelName
+	c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Account, current.Image, current.ProxyRuntime, current.Cache
+	c.Telegram, c.AIReview = current.Telegram, current.AIReview
+	c.SensitiveWords, c.exactWords = current.SensitiveWords, current.exactWords
+	c.SensitiveWordsEnabled, c.SensitiveWordMatchMode = current.SensitiveWordsEnabled, current.SensitiveWordMatchMode
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB
-	}
-	if c.ImageModelName == "" {
-		c.ImageModelName = defaultImageModelName
 	}
 	return c.publicLocked(), nil
 }
 
 func (c *Config) publicLocked() map[string]any {
-	result := publicCopy(c.raw)
-	delete(result, "image")
-	delete(result, "account")
+	result := make(map[string]any, len(c.raw)+16)
+	for key, value := range c.raw {
+		switch key {
+		case "api-key", "image", "account", "bot_token", "telegram_bot_token", "chat_id", "telegram_chat_id", "telegram", "ai_review", "sensitive_words":
+			continue
+		}
+		result[key] = copySetting(value)
+	}
 	result["image_model_name"] = c.ImageModelName
 	result["image_retention_days"] = c.Image.RetentionDays
 	result["image_poll_timeout_secs"] = c.Image.PollTimeoutSeconds
@@ -607,19 +507,15 @@ func (c *Config) publicLocked() map[string]any {
 	result["refresh_account_interval_minute"] = c.Account.RefreshIntervalMinute
 	result["auto_remove_invalid_accounts"] = c.Account.AutoRemoveInvalid
 	result["remove_conversation_after_result"] = c.Account.RemoveConversation
-	storage := map[string]any{}
-	data, _ := yaml.Marshal(c.Image.Storage)
-	yaml.Unmarshal(data, &storage)
-	storage["has_webdav_password"] = c.Image.Storage.WebDAVPassword != ""
-	delete(storage, "webdav_password")
-	result["image_storage"] = storage
+	storage := c.Image.Storage
+	result["image_storage"] = map[string]any{
+		"enabled": storage.Enabled, "mode": storage.Mode, "webdav_url": storage.WebDAVURL,
+		"webdav_username": storage.WebDAVUsername, "has_webdav_password": storage.WebDAVPassword != "",
+		"webdav_root_path": storage.WebDAVRootPath, "public_base_url": storage.PublicBaseURL,
+	}
 	result["sensitive_words_enabled"] = c.SensitiveWordsEnabled
 	result["sensitive_words"] = append([]string{}, c.SensitiveWords...)
 	result["sensitive_word_match_mode"] = NormalizeSensitiveWordMatchMode(c.SensitiveWordMatchMode)
-	delete(result, "bot_token")
-	delete(result, "telegram_bot_token")
-	delete(result, "chat_id")
-	delete(result, "telegram_chat_id")
 	result["telegram"] = map[string]any{
 		"chat_id":       c.Telegram.ChatID,
 		"has_bot_token": c.Telegram.BotToken != "",
@@ -637,13 +533,32 @@ func (c *Config) publicLocked() map[string]any {
 	maskSecrets(result)
 	return result
 }
-func publicCopy(values map[string]any) map[string]any {
-	data, _ := yaml.Marshal(values)
-	result := map[string]any{}
-	yaml.Unmarshal(data, &result)
-	delete(result, "api-key")
-	return result
+
+func copySettingMap[K comparable](src map[K]any) map[K]any {
+	out := make(map[K]any, len(src))
+	for key, item := range src {
+		out[key] = copySetting(item)
+	}
+	return out
 }
+
+func copySetting(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return copySettingMap(v)
+	case map[any]any:
+		return copySettingMap(v)
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = copySetting(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
 func maskSecrets(values map[string]any) {
 	if runtime, ok := values["proxy_runtime"].(map[string]any); ok {
 		if clearance, ok := runtime["clearance"].(map[string]any); ok {

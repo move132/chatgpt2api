@@ -73,7 +73,7 @@ func (s *CatalogService) List(ctx context.Context, refresh bool) ([]string, erro
 		}
 	}
 	if total > 0 {
-		union[s.config.ImageModelName] = true
+		union[s.config.Snapshot().ImageModelName] = true
 	}
 	result := make([]string, 0, len(union))
 	for model := range union {

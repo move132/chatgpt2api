@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
+	"testing/quick"
 
 	tls_client "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
@@ -28,32 +29,22 @@ func (prepareProvider) UpstreamClearance(context.Context, string) (string, map[s
 // 上游 prepare 接口最多接受 2 个 upload ID，3 个及以上会返回 422
 // Invalid conversation body（#426）；正式会话消息仍然携带全部附件。
 func TestPreparePayloadUploadIDs(t *testing.T) {
+	prop := func(ids []string) bool {
+		mimeTypes := []string{"image/png"}
+		body := preparePayload("gpt-5-6", []string{"picture_v2"}, mimeTypes, ids)
+		raw, ok := body["prepare_image_upload_ids"]
+		got, _ := raw.([]string)
+		types, _ := body["attachment_mime_types"].([]string)
+		return ok == (len(ids) == 1 || len(ids) == 2) && (!ok || slices.Equal(got, ids)) && slices.Equal(types, mimeTypes)
+	}
 	ids := []string{"file_1", "file_2", "file_3", "file_4"}
-	for _, test := range []struct {
-		count int
-		want  []string
-	}{
-		{0, nil},
-		{1, []string{"file_1"}},
-		{2, []string{"file_1", "file_2"}},
-		{3, nil},
-		{4, nil},
-	} {
-		body := preparePayload("gpt-5-6", []string{"picture_v2"}, []string{"image/png"}, ids[:test.count])
-		value, ok := body["prepare_image_upload_ids"]
-		if test.want == nil {
-			if ok {
-				t.Errorf("count=%d: prepare_image_upload_ids = %v, want omitted", test.count, value)
-			}
-		} else {
-			got, _ := value.([]string)
-			if !ok || !slices.Equal(got, test.want) {
-				t.Errorf("count=%d: prepare_image_upload_ids = %v, want %v", test.count, value, test.want)
-			}
+	for i := 0; i <= len(ids); i++ {
+		if !prop(ids[:i]) {
+			t.Fatalf("count=%d", i)
 		}
-		if _, ok := body["attachment_mime_types"]; !ok {
-			t.Errorf("count=%d: attachment_mime_types missing", test.count)
-		}
+	}
+	if err := quick.Check(prop, nil); err != nil {
+		t.Fatal(err)
 	}
 }
 
