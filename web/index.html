@@ -127,8 +127,9 @@
   </dialog>
 
   <!-- 图片查看器 -->
-  <div class="lightbox" x-data x-show="$store.lightbox.open" x-cloak
-       @keydown.escape.window="$store.lightbox.open = false"
+  <dialog class="lightbox" x-data
+       x-effect="$store.lightbox.open ? (!$el.open && $el.showModal()) : ($el.open && $el.close())"
+       @close="$store.lightbox.open = false"
        @keydown.left.window="$store.lightbox.open && $store.lightbox.index > 0 && ($store.lightbox.index--, $store.lightbox.zoom = false)"
        @keydown.right.window="$store.lightbox.open && $store.lightbox.index < $store.lightbox.images.length - 1 && ($store.lightbox.index++, $store.lightbox.zoom = false)"
        @click.self="$store.lightbox.open = false">
@@ -143,7 +144,7 @@
     </div>
     <button type="button" class="lightbox-nav lightbox-prev btn btn-circle" aria-label="上一张" x-show="$store.lightbox.index > 0" @click="$store.lightbox.index--; $store.lightbox.zoom = false"><ui-icon name="chevron-left"></ui-icon></button>
     <button type="button" class="lightbox-nav lightbox-next btn btn-circle" aria-label="下一张" x-show="$store.lightbox.index < $store.lightbox.images.length - 1" @click="$store.lightbox.index++; $store.lightbox.zoom = false"><ui-icon name="chevron-right"></ui-icon></button>
-  </div>
+  </dialog>
 
   <!-- 页面模板：路由按 id 克隆到主内容区 -->
   <template id="page-login">
@@ -457,11 +458,17 @@
                       <button type="button" class="btn btn-ghost btn-xs" :aria-expanded="open" @click="open = !open"><ui-icon name="sliders-horizontal" class="icon-sm"></ui-icon><span x-text="settingsLabel"></span></button>
                       <div class="chat-pop vstack" x-show="open" x-cloak x-transition.opacity>
                         <div class="chat-pop-row">
-                          <span class="field-label">数量</span>
-                          <div class="tabs tabs-box tabs-sm" role="tablist">
-                            <template x-for="count in 8" :key="count">
-                              <button type="button" role="tab" class="tab" :class="{ 'tab-active': settings.count === count }" x-text="count" @click="settings.count = count"></button>
-                            </template>
+                          <span class="field-label">数量<span class="tooltip tooltip-right field-help" data-tip="单次最多 50 张"><ui-icon name="info" class="icon-sm"></ui-icon></span></span>
+                          <div class="row">
+                            <div class="tabs tabs-box tabs-sm" role="tablist">
+                              <template x-for="count in countPresets" :key="count">
+                                <button type="button" role="tab" class="tab" :class="{ 'tab-active': settings.count === count }" x-text="count" @click="setCount(count)"></button>
+                              </template>
+                            </div>
+                            <label class="input input-sm chat-count-input">
+                              <input type="number" class="num" min="1" :max="maxImageCount" step="1" inputmode="numeric" aria-label="生成数量" :value="settings.count" @input="inputCount($event)" @change="commitCount($event)" @blur="commitCount($event)" @keydown.enter.prevent="commitCount($event)">
+                              <span class="text-subtle">张</span>
+                            </label>
                           </div>
                         </div>
                         <div class="vstack vstack-sm">
