@@ -1194,7 +1194,7 @@
 
           <div class="center-fill" x-show="loading && !items.length"><span class="loading loading-spinner loading-sm"></span></div>
           <div class="empty" x-show="!loading && !items.length"><ui-icon name="images"></ui-icon><span x-text="filtered ? '没有符合条件的图片' : '暂无图片'"></span></div>
-          <ui-pager x-show="items.length > 12" :page="page" :size="size" :total="items.length" sizes="12,24,48" @change="page = $event.detail.page; size = $event.detail.size"></ui-pager>
+          <ui-pager x-show="items.length > 10" :page="page" :size="size" :total="items.length" @change="page = $event.detail.page; size = $event.detail.size"></ui-pager>
         </section>
       </div>
 
