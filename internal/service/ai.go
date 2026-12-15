@@ -30,13 +30,14 @@ import (
 )
 
 type AIService struct {
-	accounts *AccountService
-	catalog  *CatalogService
-	images   *ImageService
-	logs     *LogService
-	proxy    *ProxyService
-	config   *config.Config
-	cache    ttlCache[string]
+	accounts     *AccountService
+	catalog      *CatalogService
+	images       *ImageService
+	logs         *LogService
+	proxy        *ProxyService
+	config       *config.Config
+	cache        ttlCache[string]
+	telegramSlot chan struct{}
 
 	fallbackMu       sync.Mutex
 	fallbackImageURL string
@@ -69,6 +70,8 @@ type ImageResult struct {
 	URL           string
 	RevisedPrompt string
 	Fallback      bool
+	width, height int
+	fileRel       string
 }
 type ImageError struct {
 	Err            error
@@ -84,7 +87,7 @@ func (e *ImageError) Error() string { return e.Err.Error() }
 func (e *ImageError) Unwrap() error { return e.Err }
 
 func NewAIService(accounts *AccountService, catalog *CatalogService, images *ImageService, logs *LogService, proxy *ProxyService, config *config.Config) *AIService {
-	return &AIService{accounts: accounts, catalog: catalog, images: images, logs: logs, proxy: proxy, config: config}
+	return &AIService{accounts: accounts, catalog: catalog, images: images, logs: logs, proxy: proxy, config: config, telegramSlot: make(chan struct{}, 1)}
 }
 
 func (s *AIService) Text(ctx context.Context, modelName string, messages []map[string]any, effort string, search bool, delta func(string) error, callLog *CallLog) (string, error) {
@@ -305,7 +308,7 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 				callLog.Add("开始轮询上游图片", map[string]any{"conversation_id": conversationID, "position": index})
 			})
 			if err == nil && len(ids) > 0 {
-				callLog.Add("获取到上游图片", map[string]any{"conversation_id": conversationID, "image_ids": ids, "position": index})
+				callLog.Add("开始下载上游图片", map[string]any{"conversation_id": conversationID, "image_ids": ids, "position": index})
 				data, err = client.Download(ctx, conversationID, ids[0])
 			}
 		}
@@ -315,13 +318,21 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, imageRetryable(imageErr), imageErr
 	}
+	callLog.Add("正在保存图片", map[string]any{"position": index, "bytes": len(data)})
 	stored, err := s.images.Save(ctx, data, request.BaseURL)
 	if err != nil {
 		imageErr := newImageError(err)
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, true, imageErr
 	}
-	result := ImageResult{B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, RevisedPrompt: request.Prompt}
+	result := ImageResult{URL: stored.URL, RevisedPrompt: request.Prompt}
+	if stored.Width != nil && stored.Height != nil {
+		result.width, result.height = *stored.Width, *stored.Height
+	}
+	result.fileRel = stored.Rel
+	if request.ResponseFormat != "url" {
+		result.B64 = base64.StdEncoding.EncodeToString(data)
+	}
 	callLog.Add("图片已保存", map[string]any{"position": index, "url": stored.URL})
 	success = true
 	return result, false, nil
@@ -448,10 +459,16 @@ func (s *AIService) sensitiveWordFallback(ctx context.Context, request ImageRequ
 }
 
 func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *CallLog) ([]ImageResult, error) {
+	if err := ctx.Err(); err != nil {
+		imageErr := newImageError(err)
+		callLog.Save("调用失败", "failed", map[string]any{"error": imageErr.Error()})
+		return nil, imageErr
+	}
 	cfg := s.config.Snapshot()
 	if request.Model == "" || request.Model == "auto" {
 		request.Model = cfg.ImageModelName
 	}
+	callLog.Update(map[string]any{"model": request.Model, "request_text": requestPreview(request.Prompt)})
 	if request.Count < 1 || request.Count > 4 {
 		err := errors.New("n must be between 1 and 4")
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
@@ -480,6 +497,11 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 			return nil, imageErr
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		imageErr := newImageError(err)
+		callLog.Save("调用失败", "failed", map[string]any{"error": imageErr.Error()})
+		return nil, imageErr
+	}
 	request.Images = applyMasks(request.Images, request.Masks)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -488,7 +510,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	var wait sync.WaitGroup
 	for index := range request.Count {
 		wait.Go(func() {
-			for attempt := 0; ; attempt++ {
+			for attempt := 0; runCtx.Err() == nil; attempt++ {
 				result, retryable, err := s.generateImage(runCtx, request, callLog, index)
 				if err == nil {
 					results[index] = result
@@ -511,11 +533,19 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 			finalErr = err
 		}
 	}
+	if ctx.Err() != nil {
+		finalErr = newImageError(ctx.Err())
+	}
 	if err := finalErr; err != nil {
 		detail := map[string]any{"error": err.Error()}
 		var imageErr *ImageError
 		if errors.As(err, &imageErr) {
-			detail["account_email"], detail["conversation_id"] = imageErr.AccountEmail, imageErr.ConversationID
+			if imageErr.AccountEmail != "" {
+				detail["account_email"] = imageErr.AccountEmail
+			}
+			if imageErr.ConversationID != "" {
+				detail["conversation_id"] = imageErr.ConversationID
+			}
 		}
 		callLog.Save("调用失败", "failed", detail)
 		return nil, err
@@ -603,7 +633,10 @@ func applyMasks(images [][]byte, masks [][]byte) [][]byte {
 			continue
 		}
 		bounds := source.Bounds()
-		resized := imaging.Resize(mask, bounds.Dx(), bounds.Dy(), imaging.Lanczos)
+		resized := mask
+		if mask.Bounds() != bounds {
+			resized = imaging.Resize(mask, bounds.Dx(), bounds.Dy(), imaging.Lanczos)
+		}
 		alpha := image.NewAlpha(bounds)
 		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 			for x := bounds.Min.X; x < bounds.Max.X; x++ {

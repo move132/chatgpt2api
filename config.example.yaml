@@ -102,7 +102,7 @@ image:
   poll_interval_secs: 5
   # 图片任务首轮等待时间（秒）
   poll_initial_wait_secs: 10
-  # 单次图片生成并发账号数
+  # 每个账号同时生成的图片数
   account_concurrency: 3
   # 生图失败（非内容违规）时更换账号重试的次数
   account_retries: 2

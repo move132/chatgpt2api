@@ -2,7 +2,10 @@ package repository
 
 import (
 	"context"
+	"strings"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 type Log struct {
@@ -42,7 +45,40 @@ func (r *Repository) Logs(ctx context.Context, startDate string, endDate string,
 
 func (r *Repository) SaveLog(ctx context.Context, item Log) error {
 	item.Status, item.Model, item.DurationMS = logColumns(item.Detail)
-	return r.db.WithContext(ctx).Save(&item).Error
+	return r.db.WithContext(ctx).Create(&item).Error
+}
+
+// FailRunningLogs 在单实例启动、开始接收请求之前执行。停机时间不计入调用耗时。
+func (r *Repository) FailRunningLogs(ctx context.Context, started time.Time) error {
+	const stage = "调用中断"
+	const reason = "服务已重启，调用中断，耗时截至最后一次进度"
+	stamp := started.UTC().Format(time.RFC3339)
+	var batch []Log
+	return r.db.WithContext(ctx).Where("status = ?", "running").FindInBatches(&batch, 100, func(tx *gorm.DB, _ int) error {
+		for _, item := range batch {
+			if !item.Time.Before(started) {
+				continue
+			}
+			detail := item.Detail
+			if detail == nil {
+				detail = make(map[string]any)
+			}
+			previous, _ := detail["stage"].(string)
+			last, _ := detail["updated_at"].(string)
+			if _, err := time.Parse(time.RFC3339, last); err != nil {
+				last = item.Time.Add(time.Duration(item.DurationMS) * time.Millisecond).UTC().Format(time.RFC3339)
+			}
+			events, _ := detail["events"].([]any)
+			detail["events"] = append(events, map[string]any{"message": stage, "time": last, "elapsed_ms": item.DurationMS})
+			detail["status"], detail["error"], detail["stage"] = "failed", reason, stage
+			detail["ended_at"], detail["updated_at"], detail["duration_ms"] = last, stamp, item.DurationMS
+			update := Log{Summary: strings.TrimSuffix(item.Summary, previous) + stage, Status: "failed", Detail: detail}
+			if err := tx.Model(&Log{}).Where("id = ? AND status = ?", item.ID, "running").Updates(update).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}).Error
 }
 
 func (r *Repository) UpdateLog(ctx context.Context, id string, summary string, detail map[string]any) error {

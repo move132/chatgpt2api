@@ -506,7 +506,15 @@ func (u *OpenAIBackendAPI) Download(ctx context.Context, conversationID string, 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, responseError("image download", response)
 	}
-	return io.ReadAll(response.Body)
+	// 常见下载一次分配，限制预分配量，仍完整读取长度未知或分块传输的图片。
+	var data bytes.Buffer
+	if response.ContentLength > 0 {
+		data.Grow(int(min(response.ContentLength, 8<<20)) + bytes.MinRead)
+	}
+	if _, err := data.ReadFrom(response.Body); err != nil {
+		return nil, err
+	}
+	return data.Bytes(), nil
 }
 
 func (u *OpenAIBackendAPI) GenerateImage(ctx context.Context, prompt string, model string, images [][]byte) ([]byte, string, error) {

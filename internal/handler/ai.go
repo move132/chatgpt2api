@@ -170,11 +170,14 @@ func (h *AIHandler) responses(c *gin.Context) {
 		body["model"] = model
 	}
 	isImageGeneration := hasResponseImageGenerationTool(body)
+	var callLog *service.CallLog
 	if isImageGeneration {
+		callLog = h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", "", time.Now())
 		logImageJSONRequest(c, body)
 	}
 	rawMessages := protocol.MessagesFromInput(body["input"], body["instructions"])
 	if err := decodeMessageImages(c.Request.Context(), rawMessages); err != nil {
+		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
@@ -187,11 +190,11 @@ func (h *AIHandler) responses(c *gin.Context) {
 		functionTools = false
 	}
 	if search && protocol.SearchQuery(messages) == "" {
-		writeError(c, http.StatusBadRequest, errors.New("input text is required for web_search"))
+		err := errors.New("input text is required for web_search")
+		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
+		writeError(c, http.StatusBadRequest, err)
 		return
 	}
-	requestData, _ := json.Marshal(messages)
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", string(requestData), time.Now())
 	if isImageGeneration {
 		id, created := service.NewID("resp_"), time.Now().Unix()
 		request := imageRequestFromMessages(rawMessages, model, body, requestBaseURL(c))
@@ -241,6 +244,8 @@ func (h *AIHandler) responses(c *gin.Context) {
 		c.JSON(http.StatusOK, response)
 		return
 	}
+	requestData, _ := json.Marshal(messages)
+	callLog = h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", string(requestData), time.Now())
 	if h.rejectOnTextReview(c, rawMessages, callLog) {
 		return
 	}
@@ -415,17 +420,17 @@ func (h *AIHandler) messages(c *gin.Context) {
 }
 
 func (h *AIHandler) images(c *gin.Context) {
-	logIncomingImageEndpointRequest(c)
-	request, err := parseImageRequest(c)
-	if err != nil {
-		writeError(c, http.StatusBadRequest, err)
-		return
-	}
 	summary := "文生图"
 	if strings.HasSuffix(c.Request.URL.Path, "/edits") {
 		summary = "图生图"
 	}
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, request.Model, summary, request.Prompt, time.Now())
+	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, "", summary, "", time.Now())
+	request, err := parseImageRequest(c)
+	if err != nil {
+		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
 	results, err := h.service.Images(c.Request.Context(), request, callLog)
 	if err != nil {
 		writeImageError(c, err)
@@ -463,6 +468,10 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 		if err := c.Request.ParseMultipartForm(0); err != nil {
 			return result, err
 		}
+		defer c.Request.MultipartForm.RemoveAll()
+		if strings.HasPrefix(c.Request.URL.Path, "/v1/") {
+			logImageMultipartRequest(c.Request)
+		}
 		result.Prompt, result.Model, result.Size, result.Quality, result.ResponseFormat = c.PostForm("prompt"), c.DefaultPostForm("model", result.Model), c.PostForm("size"), c.DefaultPostForm("quality", result.Quality), c.DefaultPostForm("response_format", result.ResponseFormat)
 		count, err := strconv.Atoi(c.DefaultPostForm("n", "1"))
 		if err != nil {
@@ -493,7 +502,8 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 				if err != nil {
 					return result, err
 				}
-				data, err := io.ReadAll(file)
+				data := make([]byte, header.Size)
+				_, err = io.ReadFull(file, data)
 				file.Close()
 				if err != nil {
 					return result, err
@@ -525,7 +535,8 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 				if err != nil {
 					return result, err
 				}
-				data, err := io.ReadAll(file)
+				data := make([]byte, header.Size)
+				_, err = io.ReadFull(file, data)
 				file.Close()
 				if err != nil {
 					return result, err
@@ -556,6 +567,9 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 	var body map[string]any
 	if err := c.ShouldBindJSON(&body); err != nil {
 		return result, err
+	}
+	if strings.HasPrefix(c.Request.URL.Path, "/v1/") {
+		logImageJSONRequest(c, body)
 	}
 	if value, ok := body["prompt"].(string); ok {
 		result.Prompt = value

@@ -121,30 +121,29 @@ func TestImageRequestLoggingSummarizesJSONAndMultipart(t *testing.T) {
 		handlerLogMu.Unlock()
 	}()
 
-	// 1. JSON 请求：DataURL 与内联 Base64 摘要，且请求体可继续被 parseImageRequest 读取
+	// 1. JSON 与 multipart 只解析一次，摘要不得泄漏凭据
 	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("png-data"))
 	rawB64 := base64.StdEncoding.EncodeToString([]byte("raw-b64"))
 	jsonPayload, _ := json.Marshal(map[string]any{
-		"prompt": "edit image",
-		"images": []any{dataURL, map[string]any{"b64_json": rawB64}, "https://cdn.example/keep.png"},
+		"prompt":  "edit image",
+		"images":  []any{dataURL, map[string]any{"b64_json": rawB64}},
+		"options": map[string]any{"api_key": "body-secret", "url": "https://name:url-secret@cdn.example/keep.png?sig=other-secret"},
 	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits?trace=1&trace=2", bytes.NewReader(jsonPayload))
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits?trace=1&trace=2&access%5Ftoken=query-secret", bytes.NewReader(jsonPayload))
 	req.RemoteAddr = "10.0.0.8:54321"
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer raw-secret-token")
 
-	ctx := testContext(req)
-	logIncomingImageEndpointRequest(ctx)
-
-	// 验证 Body 已恢复，parseImageRequest 仍可正常解析
-	parsedReq, err := parseImageRequest(ctx)
-	if err != nil && !strings.Contains(err.Error(), "image_url") {
-		// https://cdn.example 在无网络测试下 decodeImage 会报错，仅验证未报 EOF
-		if strings.Contains(err.Error(), "EOF") {
-			t.Fatalf("body was not restored: %v", err)
-		}
+	req.Header.Add("Cookie", "cookie-secret")
+	req.Header.Add("X-API-Key", "key-secret")
+	req.Header.Add("Proxy-Authorization", "proxy-secret")
+	parsedReq, err := parseImageRequest(testContext(req))
+	if err != nil || len(parsedReq.Images) != 2 || req.Header.Get("Authorization") != "Bearer raw-secret-token" {
+		t.Fatalf("parseImageRequest: %v, images=%d", err, len(parsedReq.Images))
 	}
-	_ = parsedReq
+	if strings.Contains(logBuf.String(), "secret") {
+		t.Fatal("request log contains a credential")
+	}
 
 	var logged map[string]any
 	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &logged); err != nil {
@@ -154,12 +153,12 @@ func TestImageRequestLoggingSummarizesJSONAndMultipart(t *testing.T) {
 		t.Fatalf("unexpected log metadata: %#v", logged)
 	}
 	headers, _ := logged["headers"].(map[string]any)
-	if headers["Authorization"] != "Bearer raw-secret-token" {
-		t.Fatalf("Authorization header was altered: %#v", headers)
+	if headers["Authorization"] != redacted || headers["Content-Type"] != "application/json" {
+		t.Fatal("request headers not properly sanitized")
 	}
 	params, _ := logged["parameters"].(map[string]any)
 	imgs, _ := params["images"].([]any)
-	if len(imgs) != 3 {
+	if len(imgs) != 2 {
 		t.Fatalf("summarized images = %#v", imgs)
 	}
 	firstImg, _ := imgs[0].(map[string]any)
@@ -171,8 +170,8 @@ func TestImageRequestLoggingSummarizesJSONAndMultipart(t *testing.T) {
 	if secondB64["type"] != "inline_image_data" {
 		t.Fatalf("second image summary = %#v", secondObj)
 	}
-	if imgs[2] != "https://cdn.example/keep.png" {
-		t.Fatalf("third image URL should remain intact: %#v", imgs[2])
+	if params["options"].(map[string]any)["url"] != "https://cdn.example/keep.png" {
+		t.Fatal("URL should retain the path without credentials or query")
 	}
 
 	// 2. Multipart 请求：记录表单字段与上传文件元信息，且不影响后续 parseImageRequest
@@ -180,6 +179,7 @@ func TestImageRequestLoggingSummarizesJSONAndMultipart(t *testing.T) {
 	var mpBody bytes.Buffer
 	writer := multipart.NewWriter(&mpBody)
 	_ = writer.WriteField("prompt", "multipart edit")
+	_ = writer.WriteField("access_token", "multipart-secret")
 	part, err := writer.CreateFormFile("image", "upload.png")
 	if err != nil {
 		t.Fatal(err)
@@ -190,8 +190,14 @@ func TestImageRequestLoggingSummarizesJSONAndMultipart(t *testing.T) {
 	mpReq := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &mpBody)
 	mpReq.Header.Set("Content-Type", writer.FormDataContentType())
 	mpCtx := testContext(mpReq)
-	logIncomingImageEndpointRequest(mpCtx)
 	mpParsed, err := parseImageRequest(mpCtx)
+	if file, err := mpReq.MultipartForm.File["image"][0].Open(); err == nil {
+		file.Close()
+		t.Fatal("temporary upload retained after parsing")
+	}
+	if strings.Contains(logBuf.String(), "multipart-secret") {
+		t.Fatal("multipart log contains a credential")
+	}
 	if err != nil || len(mpParsed.Images) != 1 || string(mpParsed.Images[0]) != "123456" {
 		t.Fatalf("parseImageRequest after multipart log failed: %v, images=%d", err, len(mpParsed.Images))
 	}

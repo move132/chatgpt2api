@@ -122,10 +122,15 @@ func (s *TaskService) runImage(identity Identity, task repository.Task, request 
 	ctx := context.Background()
 	now := time.Now().UTC()
 	task.Status, task.Progress, task.StartedAt, task.UpdatedAt = "running", "", &now, now
-	s.repo.SaveTask(ctx, task)
+	_, err := s.repo.SaveTask(ctx, task)
 	started := time.Now()
 	callLog := s.ai.logs.NewCallLog(identity, map[string]string{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[task.Type], task.Model, task.Type+" ", task.Prompt, started)
-	results, err := s.ai.Images(ctx, request, callLog)
+	var results []ImageResult
+	if err == nil {
+		results, err = s.ai.Images(ctx, request, callLog)
+	} else {
+		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
+	}
 	ended := time.Now().UTC()
 	duration := int(time.Since(started).Milliseconds())
 	task.EndedAt, task.UpdatedAt, task.DurationMS = &ended, ended, &duration

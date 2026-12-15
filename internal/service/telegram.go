@@ -34,7 +34,7 @@ const (
 )
 
 var (
-	telegramAPI      = "https://api.telegram.org"
+	telegramAPI       = "https://api.telegram.org"
 	telegramImagesDir = filepath.Join("data", "images")
 
 	serviceLogMu     sync.Mutex
@@ -75,15 +75,28 @@ func (s *AIService) sendImagesToTelegramAsync(images []ImageResult, prompt strin
 		client = s.proxy.Client("", false, true)
 	}
 	results := append([]ImageResult(nil), images...)
+	// 已保存的图片在发送时再读，等待 Telegram 的协程不持有整份 Base64。
+	for i := range results {
+		if results[i].fileRel != "" {
+			results[i].B64 = ""
+		}
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		if err := sendImagesToTelegram(ctx, client, settings, results, prompt); err != nil {
+		select {
+		case s.telegramSlot <- struct{}{}:
+			defer func() { <-s.telegramSlot }()
+		case <-ctx.Done():
+			logJSONEvent(map[string]any{"event": "tg_image_send_fail", "error": "等待 Telegram 发送超时"})
+			return
+		}
+		if err := s.sendImagesToTelegram(ctx, client, settings, results, prompt); err != nil {
 			logJSONEvent(map[string]any{
 				"event":        "tg_image_send_fail",
 				"image_count":  len(results),
 				"proxy_source": proxySource,
-				"error":        err.Error(),
+				"error":        strings.ReplaceAll(err.Error(), settings.BotToken, "[REDACTED]"),
 			})
 			return
 		}
@@ -95,7 +108,7 @@ func (s *AIService) sendImagesToTelegramAsync(images []ImageResult, prompt strin
 	}()
 }
 
-func sendImagesToTelegram(ctx context.Context, client *http.Client, settings config.TelegramSettings, images []ImageResult, prompt string) error {
+func (s *AIService) sendImagesToTelegram(ctx context.Context, client *http.Client, settings config.TelegramSettings, images []ImageResult, prompt string) error {
 	token := strings.TrimSpace(settings.BotToken)
 	if token == "" || len(images) == 0 {
 		return nil
@@ -125,6 +138,12 @@ func sendImagesToTelegram(ctx context.Context, client *http.Client, settings con
 		rawURL := strings.TrimSpace(image.URL)
 		if rawURL == "" {
 			continue
+		}
+		if image.fileRel != "" && s.images != nil {
+			if data, err := s.images.Bytes(ctx, image.fileRel); err == nil && len(data) > 0 {
+				payload = append(payload, telegramImagePayload{data: data})
+				continue
+			}
 		}
 		if data, ok := loadLocalImageFromURL(rawURL); ok {
 			payload = append(payload, telegramImagePayload{data: data})

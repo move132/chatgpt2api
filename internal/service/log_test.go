@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -136,6 +137,31 @@ func TestLogPrefixAndTerminalState(t *testing.T) {
 		text := strings.Repeat("猫", n)
 		if requestPreview(text) != text && n <= 1000 || n == 1001 && requestPreview(text) != strings.Repeat("猫", 999)+"…" {
 			t.Fatal(n)
+		}
+	}
+}
+
+func TestCallLogWriteRetry(t *testing.T) {
+	for _, tc := range []struct {
+		retry    bool
+		err      error
+		attempts int
+	}{
+		{true, errors.New("transient"), 2}, {true, repository.ErrNotFound, 1}, {false, errors.New("transient"), 1},
+	} {
+		attempts := 0
+		ok := writeCallLog("test", tc.retry, func(ctx context.Context) error {
+			if _, bounded := ctx.Deadline(); !bounded {
+				t.Fatal("missing log write deadline")
+			}
+			attempts++
+			if attempts == 1 {
+				return tc.err
+			}
+			return nil
+		})
+		if attempts != tc.attempts || ok != (attempts == 2) {
+			t.Fatalf("attempts=%d ok=%v", attempts, ok)
 		}
 	}
 }

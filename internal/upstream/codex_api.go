@@ -93,19 +93,17 @@ func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	var textOutput strings.Builder
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
+		// 图片事件可能包含数 MB 的 Base64，直接解析扫描缓冲区。
+		raw, ok := bytes.CutPrefix(bytes.TrimSpace(scanner.Bytes()), []byte("data:"))
+		raw = bytes.TrimSpace(raw)
+		if !ok || len(raw) == 0 {
 			continue
 		}
-		raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if raw == "" {
-			continue
-		}
-		if raw == "[DONE]" {
+		if bytes.Equal(raw, []byte("[DONE]")) {
 			break
 		}
 		var event map[string]any
-		if json.Unmarshal([]byte(raw), &event) != nil {
+		if json.Unmarshal(raw, &event) != nil {
 			continue
 		}
 		if errText, policy := extractErrorValue(event["error"]); errText != "" {

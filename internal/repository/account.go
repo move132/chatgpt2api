@@ -258,7 +258,7 @@ func (r *Repository) ImageAccountAvailable(ctx context.Context, routes []string,
 	return result.RowsAffected > 0, result.Error
 }
 
-func (r *Repository) ReleaseImageAccount(ctx context.Context, email string, success bool, now string) (Account, error) {
+func (r *Repository) ReleaseImageAccount(ctx context.Context, email string, success bool, now string) error {
 	values := map[string]any{
 		"image_inflight": gorm.Expr("CASE WHEN image_inflight > 0 THEN image_inflight - 1 ELSE 0 END"),
 		"last_used_at":   now,
@@ -273,12 +273,12 @@ func (r *Repository) ReleaseImageAccount(ctx context.Context, email string, succ
 	}
 	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Updates(values)
 	if result.Error != nil {
-		return Account{}, result.Error
+		return result.Error
 	}
 	if result.RowsAffected == 0 {
-		return Account{}, ErrNotFound
+		return ErrNotFound
 	}
-	return r.AccountByEmail(ctx, email)
+	return nil
 }
 
 func (r *Repository) ReleaseImageAccountByID(ctx context.Context, id int64) error {

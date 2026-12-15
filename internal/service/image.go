@@ -11,12 +11,12 @@ import (
 	"image/png"
 	"io"
 	"mime"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
@@ -26,24 +26,40 @@ import (
 )
 
 type ImageService struct {
-	repo   *repository.Repository
-	config *config.Config
-	root   string
-	mu     sync.Mutex
+	repo     *repository.Repository
+	config   *config.Config
+	root     string
+	fileLock chan struct{}
 }
 
 type StoredImage struct {
-	Rel     string
-	URL     string
-	Storage string
-	Size    int64
+	Rel           string
+	URL           string
+	Storage       string
+	Size          int64
+	Width, Height *int
 }
 
 func NewImageService(repo *repository.Repository, config *config.Config) *ImageService {
-	return &ImageService{repo: repo, config: config, root: filepath.Join("data", "images")}
+	return &ImageService{repo: repo, config: config, root: filepath.Join("data", "images"), fileLock: make(chan struct{}, 1)}
 }
 
+// 同步图库时可能长时间持锁，等待写入索引的请求仍能响应超时和取消。
+func (s *ImageService) lockFiles(ctx context.Context) error {
+	select {
+	case s.fileLock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *ImageService) unlockFiles() { <-s.fileLock }
+
 func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (StoredImage, error) {
+	if err := ctx.Err(); err != nil {
+		return StoredImage{}, err
+	}
 	digest := md5.Sum(data)
 	now := time.Now()
 	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), strconvTime(now)+"_"+hex.EncodeToString(digest[:])+".png"))
@@ -63,7 +79,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 		}
 	}
 	if webdav {
-		client := webdavClient(settings)
+		client := webdavClient(ctx, settings)
 		if err := client.MkdirAll(filepath.ToSlash(filepath.Dir(filepath.Join(settings.WebDAVRootPath, rel))), 0755); err != nil {
 			return StoredImage{}, err
 		}
@@ -81,8 +97,10 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 		storage = "both"
 	}
 	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Width: width, Height: height, CreatedAt: now.UTC().Format(time.RFC3339)}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.lockFiles(ctx); err != nil {
+		return StoredImage{}, err
+	}
+	defer s.unlockFiles()
 	if err := s.repo.SaveFile(ctx, item); err != nil {
 		return StoredImage{}, err
 	}
@@ -90,7 +108,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 	if public == "" {
 		public = baseURL + "/images"
 	}
-	return StoredImage{Rel: rel, URL: strings.TrimSuffix(public, "/") + "/" + rel, Storage: storage, Size: int64(len(data))}, nil
+	return StoredImage{Rel: rel, URL: strings.TrimSuffix(public, "/") + "/" + rel, Storage: storage, Size: int64(len(data)), Width: width, Height: height}, nil
 }
 
 func (s *ImageService) Bytes(ctx context.Context, rel string) ([]byte, error) {
@@ -106,7 +124,7 @@ func (s *ImageService) Bytes(ctx context.Context, rel string) ([]byte, error) {
 		return nil, repository.ErrNotFound
 	}
 	settings := s.config.Snapshot().Image.Storage
-	return webdavClient(settings).Read(filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel)))
+	return webdavClient(ctx, settings).Read(filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel)))
 }
 func (s *ImageService) Thumbnail(ctx context.Context, rel string) (string, error) {
 	target, err := s.thumbnailPath(rel)
@@ -155,8 +173,10 @@ func (s *ImageService) LocalPath(rel string) (string, error) {
 }
 
 func (s *ImageService) List(ctx context.Context, baseURL string, query string, startDate string, endDate string) ([]map[string]any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.lockFiles(ctx); err != nil {
+		return nil, err
+	}
+	defer s.unlockFiles()
 	items, err := s.repo.Files(ctx, "image")
 	if err != nil {
 		return nil, err
@@ -239,16 +259,15 @@ func (s *ImageService) Delete(ctx context.Context, rel string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	removed := false
-	if os.Remove(path) == nil {
-		removed = true
+	if err := s.lockFiles(ctx); err != nil {
+		return false, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockFiles()
+	removed := os.Remove(path) == nil
 	item, err := s.repo.File(ctx, rel)
 	if err == nil && item.WebDAV {
 		settings := s.config.Snapshot().Image.Storage
-		if err := webdavClient(settings).Remove(filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel))); err == nil {
+		if err := webdavClient(ctx, settings).Remove(filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel))); err == nil {
 			removed = true
 		} else if !removed {
 			return false, err
@@ -317,8 +336,10 @@ func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
 	if !settings.Enabled || settings.Mode == "local" {
 		return nil, errors.New("WebDAV 图片存储未启用")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.lockFiles(ctx); err != nil {
+		return nil, err
+	}
+	defer s.unlockFiles()
 	items, err := s.repo.Files(ctx, "image")
 	if err != nil {
 		return nil, err
@@ -334,7 +355,7 @@ func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
 		return nil, err
 	}
 	uploaded, skipped, failed := 0, 0, 0
-	client := webdavClient(settings)
+	client := webdavClient(ctx, settings)
 	for _, file := range local {
 		item, exists := indexed[file.rel]
 		if item.WebDAV {
@@ -375,7 +396,7 @@ func (s *ImageService) TestWebDAV() map[string]any {
 	if settings.WebDAVURL == "" {
 		return map[string]any{"ok": false, "status": 0, "error": "WebDAV URL is required"}
 	}
-	client := webdavClient(settings)
+	client := webdavClient(context.Background(), settings)
 	path := filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, ".chatgpt2api_webdav_test.txt"))
 	err := client.Write(path, []byte("chatgpt2api webdav test\n"), 0644)
 	if err == nil {
@@ -516,8 +537,11 @@ func (s *ImageService) path(rel string) (string, error) {
 	}
 	return path, nil
 }
-func webdavClient(settings config.ImageStorage) *gowebdav.Client {
-	return gowebdav.NewClient(settings.WebDAVURL, settings.WebDAVUsername, settings.WebDAVPassword)
+func webdavClient(ctx context.Context, settings config.ImageStorage) *gowebdav.Client {
+	client := gowebdav.NewClient(settings.WebDAVURL, settings.WebDAVUsername, settings.WebDAVPassword)
+	client.SetInterceptor(func(_ string, req *http.Request) { *req = *req.WithContext(ctx) })
+	client.SetTimeout(120 * time.Second)
+	return client
 }
 
 type localImage struct {

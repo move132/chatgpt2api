@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"errors"
+	"log"
 	"maps"
 	"sync"
 	"time"
@@ -29,11 +31,7 @@ func (s *LogService) List(ctx context.Context, startDate string, endDate string,
 }
 
 func (s *LogService) Create(ctx context.Context, summary string, detail map[string]any) (repository.Log, error) {
-	return s.createAt(ctx, time.Now(), summary, detail)
-}
-
-func (s *LogService) createAt(ctx context.Context, at time.Time, summary string, detail map[string]any) (repository.Log, error) {
-	item := repository.Log{ID: uuid.NewString()[:32], Time: at, Summary: summary, Detail: detail}
+	item := repository.Log{ID: uuid.NewString()[:32], Time: time.Now(), Summary: summary, Detail: detail}
 	return item, s.repo.SaveLog(ctx, item)
 }
 
@@ -48,8 +46,8 @@ func (s *LogService) NewCallLog(identity Identity, endpoint string, model string
 		detail["request_text"] = requestPreview(requestText)
 	}
 	call := &CallLog{service: s, identity: identity, summary: summary, started: started, detail: detail, events: events}
-	item, err := s.createAt(context.Background(), started, summary+"调用已接收", detail)
-	if err == nil {
+	item := repository.Log{ID: uuid.NewString()[:32], Time: started, Summary: summary + "调用已接收", Detail: detail}
+	if writeCallLog(item.ID, true, func(ctx context.Context) error { return s.repo.SaveLog(ctx, item) }) {
 		call.id = item.ID
 	}
 	return call
@@ -97,7 +95,30 @@ func (l *CallLog) record(message string, status *string, detail map[string]any) 
 	l.events = append(l.events, event)
 	l.detail["updated_at"], l.detail["duration_ms"], l.detail["stage"], l.detail["events"] = event["time"], event["elapsed_ms"], message, l.events
 	if l.id != "" {
-		l.service.repo.UpdateLog(context.Background(), l.id, l.summary+message, l.detail)
+		writeCallLog(l.id, status != nil, func(ctx context.Context) error {
+			return l.service.repo.UpdateLog(ctx, l.id, l.summary+message, l.detail)
+		})
+	}
+}
+
+// 请求断开时仍需写入终态。中间进度会随下一次快照补齐，无需逐条重试。
+func writeCallLog(id string, retry bool, write func(context.Context) error) bool {
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := write(ctx)
+		cancel()
+		if err == nil {
+			return true
+		}
+		if errors.Is(err, repository.ErrNotFound) {
+			return false // 日志可能已被用户删除
+		}
+		if !retry {
+			log.Printf("写入调用日志失败 id=%s: %v", id, err)
+			return false
+		}
+		retry = false
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 

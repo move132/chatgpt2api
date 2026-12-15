@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"slices"
@@ -182,7 +183,11 @@ func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans 
 }
 
 func (s *AccountService) ReleaseImageToken(ctx context.Context, token string, success bool) {
-	s.repo.ReleaseImageAccount(ctx, tokenEmail(token), success, time.Now().UTC().Format(time.RFC3339))
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.repo.ReleaseImageAccount(ctx, tokenEmail(token), success, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		log.Printf("归还图片并发名额失败: %v", err)
+	}
 }
 
 func (s *AccountService) Refresh(ctx context.Context, tokens []string) (int, []map[string]string) {

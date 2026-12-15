@@ -34,7 +34,9 @@ func ImageUsage(request ImageRequest, results []ImageResult) map[string]any {
 	output := 0
 	for _, result := range results {
 		width, height := fallbackWidth, fallbackHeight
-		if result.B64 != "" {
+		if result.width > 0 && result.height > 0 {
+			width, height = result.width, result.height
+		} else if result.B64 != "" {
 			decoded := base64.NewDecoder(base64.StdEncoding, strings.NewReader(result.B64))
 			if w, h, ok := imageDimensions(decoded); ok {
 				width, height = w, h

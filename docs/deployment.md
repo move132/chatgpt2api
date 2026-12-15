@@ -51,6 +51,39 @@ docker compose pull
 docker compose up -d
 ```
 
+### 从本地源码更新已部署的服务
+
+默认编排文件使用远程镜像。要运行当前源码，在原部署目录使用相同的 Compose 项目名和基础编排文件。先等进行中的调用结束，再重新创建应用容器。使用 WARP 时将命令中的 `docker-compose.yml` 替换为 `docker-compose.warp.yml`。
+
+在源码根目录使用以下 `docker-compose.build.yml` 覆盖文件。
+
+```yaml
+services:
+  app:
+    image: chatgpt2api:workspace
+    build:
+      context: .
+      dockerfile: Dockerfile
+```
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build --no-deps app
+```
+
+覆盖文件只指定应用镜像和构建目录。后续用同样的命令更新，否则默认编排文件会切回远程镜像。
+
+### 图片生成与日志恢复
+
+可在后台「设置 → 图片生成」修改以下参数。
+
+| 配置项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `image.poll_timeout_secs` | 300 | 等待上游图片就绪的轮询时限，单位为秒。 |
+| `image.account_concurrency` | 3 | 单个账号同时生成的图片数量上限。 |
+| `image.account_retries` | 2 | 失败时允许换号重试的次数。 |
+
+本项目按单实例使用数据库。启动时会将未结束的调用标为失败，保留已有进度，按最后一次进度显示耗时。已中断的请求不会自动重试。
+
 ## 常用命令
 
 ```bash

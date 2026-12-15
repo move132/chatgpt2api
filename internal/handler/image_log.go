@@ -34,7 +34,22 @@ var imageParameterFields = map[string]bool{
 	"data":     true,
 }
 
+const redacted = "[REDACTED]"
+
+var imageFieldNormalizer = strings.NewReplacer("-", "", "_", "", ".", "", "[", "", "]", "")
+
+func privateImageField(name string) bool {
+	key := strings.ToLower(strings.TrimSpace(name))
+	key = imageFieldNormalizer.Replace(key)
+	return key == "key" || key == "auth" || key == "sig" || strings.Contains(key, "authorization") ||
+		strings.Contains(key, "cookie") || strings.Contains(key, "token") || strings.Contains(key, "apikey") ||
+		strings.Contains(key, "password") || strings.Contains(key, "secret") || strings.Contains(key, "signature")
+}
+
 func summarizeImageParameter(value any, fieldName string) any {
+	if privateImageField(fieldName) {
+		return redacted
+	}
 	switch typed := value.(type) {
 	case map[string]any:
 		result := make(map[string]any, len(typed))
@@ -56,8 +71,9 @@ func summarizeImageParameter(value any, fieldName string) any {
 		return result
 	case string:
 		stripped := strings.TrimSpace(typed)
-		if strings.HasPrefix(stripped, "data:image/") {
-			header, _, _ := strings.Cut(stripped, ",")
+		prefix := strings.ToLower(stripped[:min(len(stripped), 11)])
+		if strings.HasPrefix(prefix, "data:image/") {
+			header, _, _ := strings.Cut(stripped[:min(len(stripped), 64)], ",")
 			mediaType, _, _ := strings.Cut(header, ";")
 			return map[string]any{
 				"type":       "data_url",
@@ -65,13 +81,23 @@ func summarizeImageParameter(value any, fieldName string) any {
 				"length":     len(stripped),
 			}
 		}
+		if strings.HasPrefix(prefix, "http://") || strings.HasPrefix(prefix, "https://") {
+			u, err := url.Parse(stripped)
+			if err != nil {
+				return redacted
+			}
+			u.User, u.RawQuery, u.Fragment, u.ForceQuery = nil, "", "", false
+			return u.String()
+		}
 		lowerField := strings.ToLower(fieldName)
-		lowerVal := strings.ToLower(stripped)
-		if imageParameterFields[lowerField] && !strings.HasPrefix(lowerVal, "http://") && !strings.HasPrefix(lowerVal, "https://") {
+		if imageParameterFields[lowerField] || lowerField == "image_url" {
 			return map[string]any{
 				"type":   "inline_image_data",
 				"length": len(stripped),
 			}
+		}
+		if len(stripped) > 4096 {
+			return map[string]any{"type": "text", "length": len(stripped)}
 		}
 		return typed
 	default:
@@ -82,6 +108,14 @@ func summarizeImageParameter(value any, fieldName string) any {
 func requestHeaders(r *http.Request) map[string]any {
 	headers := make(map[string]any, len(r.Header))
 	for name, values := range r.Header {
+		switch http.CanonicalHeaderKey(name) {
+		case "Accept", "Accept-Encoding", "Content-Type", "Content-Length", "User-Agent":
+		default:
+			if privateImageField(name) {
+				headers[name] = redacted
+			}
+			continue
+		}
 		switch len(values) {
 		case 0:
 			continue
@@ -112,6 +146,9 @@ func requestQueryParams(rawQuery string) [][]string {
 		val, err := url.QueryUnescape(rawVal)
 		if err != nil {
 			val = rawVal
+		}
+		if privateImageField(key) {
+			val = redacted
 		}
 		items = append(items, []string{key, val})
 	}
@@ -178,62 +215,28 @@ func logImageJSONRequest(c *gin.Context, body map[string]any) {
 	logImageRequest(c.Request, summarizeImageParameter(body, ""), nil)
 }
 
-func logIncomingImageEndpointRequest(c *gin.Context) {
-	if c == nil || c.Request == nil {
-		return
-	}
-	contentType := strings.ToLower(strings.TrimSpace(strings.Split(c.GetHeader("Content-Type"), ";")[0]))
-	if contentType == "multipart/form-data" {
-		if err := c.Request.ParseMultipartForm(32 << 20); err != nil || c.Request.MultipartForm == nil {
-			logImageRequest(c.Request, map[string]any{}, nil)
-			return
+func logImageMultipartRequest(r *http.Request) {
+	parameters := make(map[string]any, len(r.MultipartForm.Value))
+	for name, values := range r.MultipartForm.Value {
+		if len(values) == 1 {
+			parameters[name] = summarizeImageParameter(values[0], name)
+		} else {
+			parameters[name] = summarizeImageParameter(values, name)
 		}
-		parameters := make(map[string]any, len(c.Request.MultipartForm.Value))
-		for name, values := range c.Request.MultipartForm.Value {
-			if len(values) == 1 {
-				parameters[name] = summarizeImageParameter(values[0], name)
-			} else if len(values) > 1 {
-				items := make([]any, 0, len(values))
-				for _, v := range values {
-					items = append(items, summarizeImageParameter(v, name))
-				}
-				parameters[name] = items
-			}
+	}
+	fileKeys := make([]string, 0, len(r.MultipartForm.File))
+	for key := range r.MultipartForm.File {
+		fileKeys = append(fileKeys, key)
+	}
+	sort.Strings(fileKeys)
+	var files []map[string]any
+	for _, field := range fileKeys {
+		for _, hdr := range r.MultipartForm.File[field] {
+			files = append(files, map[string]any{
+				"field": field, "filename": hdr.Filename,
+				"content_type": hdr.Header.Get("Content-Type"), "size": hdr.Size,
+			})
 		}
-		fileKeys := make([]string, 0, len(c.Request.MultipartForm.File))
-		for key := range c.Request.MultipartForm.File {
-			fileKeys = append(fileKeys, key)
-		}
-		sort.Strings(fileKeys)
-		files := make([]map[string]any, 0)
-		for _, field := range fileKeys {
-			for _, hdr := range c.Request.MultipartForm.File[field] {
-				files = append(files, map[string]any{
-					"field":        field,
-					"filename":     hdr.Filename,
-					"content_type": hdr.Header.Get("Content-Type"),
-					"size":         hdr.Size,
-				})
-			}
-		}
-		logImageRequest(c.Request, parameters, files)
-		return
 	}
-
-	if c.Request.Body == nil {
-		logImageRequest(c.Request, map[string]any{}, nil)
-		return
-	}
-	raw, err := io.ReadAll(c.Request.Body)
-	c.Request.Body = io.NopCloser(bytes.NewReader(raw))
-	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
-		logImageRequest(c.Request, map[string]any{}, nil)
-		return
-	}
-	var body any
-	if err := json.Unmarshal(raw, &body); err != nil {
-		logImageRequest(c.Request, map[string]any{}, nil)
-		return
-	}
-	logImageRequest(c.Request, summarizeImageParameter(body, ""), nil)
+	logImageRequest(r, parameters, files)
 }

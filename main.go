@@ -66,8 +66,16 @@ func main() {
 	handler.NewAIHandler(aiService, logService).RegisterRoutes(v1)
 	handler.NewAudioHandler(audioService, logService).RegisterRoutes(v1)
 	engine.NoRoute(handler.Static("web"))
-	repo.FailRunningTasks(context.Background(), time.Now().UTC())
-	repo.ResetAccountImageInflight(context.Background())
+	started := time.Now().UTC()
+	if err := repo.FailRunningLogs(ctx, started); err != nil {
+		log.Printf("恢复中断的调用日志失败: %v", err)
+	}
+	if err := repo.FailRunningTasks(ctx, started); err != nil {
+		log.Printf("恢复中断的任务失败: %v", err)
+	}
+	if err := repo.ResetAccountImageInflight(ctx); err != nil {
+		log.Printf("重置账号图片并发计数失败: %v", err)
+	}
 
 	scheduler := service.NewScheduler(accountService, imageService, taskService, logService, cfg)
 	scheduler.Run(ctx)

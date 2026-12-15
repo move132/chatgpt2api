@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"io"
 	"net/http"
@@ -168,9 +169,10 @@ func prepareReviewImageDataURL(img ReviewImage) (string, bool) {
 	if len(img.Data) == 0 {
 		return "", false
 	}
-	if decoded, err := imaging.Decode(bytes.NewReader(img.Data)); err == nil {
-		bounds := decoded.Bounds()
-		if bounds.Dx() > maxReviewImageEdge || bounds.Dy() > maxReviewImageEdge || len(img.Data) > 512<<10 {
+	// 小图直接使用原始数据，只在确实需要缩放或转码时才分配像素缓冲区。
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(img.Data))
+	if err == nil && (cfg.Width > maxReviewImageEdge || cfg.Height > maxReviewImageEdge || len(img.Data) > 512<<10) {
+		if decoded, err := imaging.Decode(bytes.NewReader(img.Data)); err == nil {
 			resized := imaging.Fit(decoded, maxReviewImageEdge, maxReviewImageEdge, imaging.Lanczos)
 			var buf bytes.Buffer
 			if err := jpeg.Encode(&buf, resized, &jpeg.Options{Quality: 80}); err == nil && buf.Len() > 0 {
@@ -339,6 +341,9 @@ func (s *AIService) reviewRequest(ctx context.Context, input ReviewInput, callLo
 	content, attachedImages := buildReviewMessageContent(prompt, reviewText, input.Images, settings.ReviewImages)
 
 	onFailure := func(event map[string]any) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		logJSONEvent(event)
 		callLog.Add("AI 审核异常", map[string]any{"event": event["event"], "fail_open": settings.FailOpen, "error": event["error"]})
 		if settings.FailOpen {
@@ -356,6 +361,7 @@ func (s *AIService) reviewRequest(ctx context.Context, input ReviewInput, callLo
 	if err != nil {
 		return onFailure(map[string]any{
 			"event":             "ai_review_request_failed",
+			"status_code":       statusCode,
 			"error":             err.Error(),
 			"scope":             input.Scope,
 			"attached_images":   attachedImages,
@@ -376,6 +382,7 @@ func (s *AIService) reviewRequest(ctx context.Context, input ReviewInput, callLo
 	if !ok {
 		return onFailure(map[string]any{
 			"event":           "ai_review_malformed_response",
+			"error":           "审核响应缺少 choices[0].message.content",
 			"status_code":     statusCode,
 			"body_preview":    bodyPreview,
 			"review_text_len": len(reviewText),
@@ -494,13 +501,27 @@ func (s *AIService) callAIReviewModel(ctx context.Context, endpoint string, apiK
 	if err != nil {
 		return nil, resp.StatusCode, "", err
 	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var failure struct {
+			Error struct{ Message string }
+		}
+		_ = json.Unmarshal(body, &failure)
+		message := truncatePreview(strings.ReplaceAll(failure.Error.Message, apiKey, "[REDACTED]"), 300)
+		if message == "" {
+			message = http.StatusText(resp.StatusCode)
+		}
+		return nil, resp.StatusCode, "", fmt.Errorf("AI 审核 HTTP %d: %s", resp.StatusCode, message)
+	}
 	return body, resp.StatusCode, truncatePreview(string(body), 300), nil
 }
 
 func truncatePreview(value string, limit int) string {
-	runes := []rune(strings.TrimSpace(value))
-	if len(runes) <= limit {
-		return string(runes)
+	value = strings.TrimSpace(value)
+	for i := range value {
+		if limit == 0 {
+			return value[:i] + "…"
+		}
+		limit--
 	}
-	return string(runes[:limit]) + "…"
+	return value
 }
