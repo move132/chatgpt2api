@@ -1940,6 +1940,7 @@ Alpine.data("settings", () => ({
   },
 
   isDirty(tab) {
+    if (!this.config || !this.saved) return false;
     return SETTING_TABS.find((item) => item.key === tab).fields.some((key) => JSON.stringify(this.config[key]) !== JSON.stringify(this.saved[key]));
   },
 
