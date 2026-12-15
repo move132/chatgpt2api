@@ -1647,8 +1647,8 @@ Alpine.data("gallery", () => ({
 /* ---------- 页面：logs ---------- */
 const LOG_STATUS = {
   running: { label: "调用中", title: "调用中", icon: "loader-circle", tone: "text-info", badge: "badge-info", bar: "progress-info" },
-  failed: { label: "失败", title: "调用失败", icon: "circle-x", tone: "text-danger", badge: "badge-error", bar: "progress-error" },
   success: { label: "完成", title: "调用完成", icon: "circle-check", tone: "text-success", badge: "badge-success", bar: "progress-success" },
+  failed: { label: "失败", title: "调用失败", icon: "circle-x", tone: "text-danger", badge: "badge-error", bar: "progress-error" },
 };
 
 const LOG_FIELDS = {
@@ -1669,6 +1669,7 @@ const LOG_FIELDS = {
 Alpine.data("logs", () => {
   let timer;
   let ticker;
+  let reqId = 0;
   let synced = new Map();
 
   return {
@@ -1677,6 +1678,8 @@ Alpine.data("logs", () => {
     page: 1,
     size: 20,
     range: [],
+    statusOptions: Object.entries(LOG_STATUS),
+    statusFilter: "",
     selected: [],
     loading: true,
     error: "",
@@ -1745,6 +1748,7 @@ Alpine.data("logs", () => {
       }, 1000);
       this.$watch("auto", () => this.schedule());
       this.$watch("interval", () => this.schedule());
+      this.$watch("statusFilter", () => this.go(1, this.size));
     },
 
     destroy() {
@@ -1758,9 +1762,11 @@ Alpine.data("logs", () => {
     },
 
     async load() {
+      const id = ++reqId;
       const [start_date, end_date] = this.range;
       try {
-        const data = await api(`/api/logs?${new URLSearchParams(Object.entries({ start_date, end_date, page: this.page, page_size: this.size }).filter(([, value]) => value))}`);
+        const data = await api(`/api/logs?${new URLSearchParams(Object.entries({ start_date, end_date, status: this.statusFilter, page: this.page, page_size: this.size }).filter(([, value]) => value))}`);
+        if (id !== reqId) return;
         const fetchedAt = performance.now();
         if (data.server_time) this.serverOffset = dayjs(data.server_time).valueOf() - Date.now();
         const nextSynced = new Map();
@@ -1774,9 +1780,10 @@ Alpine.data("logs", () => {
         this.error = "";
         this.refreshedAt = dayjs().format("HH:mm:ss");
       } catch (error) {
+        if (id !== reqId) return;
         this.error = error.message;
       } finally {
-        this.loading = false;
+        if (id === reqId) this.loading = false;
       }
     },
 

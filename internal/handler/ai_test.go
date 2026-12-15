@@ -391,7 +391,7 @@ func TestProtocolReplayAndLogCompletion(t *testing.T) {
 			count++
 		}
 	}
-	rows, _, err := logs.List(t.Context(), "", "", 1, 10)
+	rows, _, err := logs.List(t.Context(), "", "", "", 1, 10)
 	if err != nil || len(rows) != count {
 		t.Fatalf("logs=%d err=%v", len(rows), err)
 	}

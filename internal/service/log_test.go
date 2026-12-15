@@ -26,7 +26,7 @@ func TestCallLogUsesRFC3339Timestamps(t *testing.T) {
 	call.Add("请求上游对话", nil)
 	call.Save("调用完成", "success", nil)
 
-	items, total, err := logs.List(context.Background(), "", "", 1, 10)
+	items, total, err := logs.List(context.Background(), "", "", "", 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,6 +162,48 @@ func TestCallLogWriteRetry(t *testing.T) {
 		})
 		if attempts != tc.attempts || ok != (attempts == 2) {
 			t.Fatalf("attempts=%d ok=%v", attempts, ok)
+		}
+	}
+}
+
+func TestLogListFilterByStatus(t *testing.T) {
+	repo, err := repository.Open("sqlite:///" + filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+
+	logs := NewLogService(repo)
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+
+	running := logs.NewCallLog(Identity{ID: "k1", Name: "key"}, "/v1/chat/completions", "gpt-5", "对话：", "hi", base)
+	_ = running
+
+	ok := logs.NewCallLog(Identity{ID: "k1", Name: "key"}, "/v1/chat/completions", "gpt-5", "对话：", "ok", base.Add(time.Minute))
+	ok.Save("调用完成", "success", nil)
+
+	failed := logs.NewCallLog(Identity{ID: "k1", Name: "key"}, "/v1/chat/completions", "gpt-5", "对话：", "bad", base.Add(2*time.Minute))
+	failed.Save("调用失败", "failed", map[string]any{"error": "boom"})
+
+	for _, tc := range []struct {
+		status string
+		want   int
+	}{
+		{"", 3},
+		{"running", 1},
+		{"success", 1},
+		{"failed", 1},
+		{"unknown", 0},
+	} {
+		items, total, err := logs.List(context.Background(), "", "", tc.status, 1, 10)
+		if err != nil {
+			t.Fatalf("status=%q err=%v", tc.status, err)
+		}
+		if int(total) != tc.want || len(items) != tc.want {
+			t.Fatalf("status=%q got total=%d len=%d, want %d", tc.status, total, len(items), tc.want)
+		}
+		if tc.status != "" && tc.want == 1 && items[0].Status != tc.status {
+			t.Fatalf("status=%q got item status %q", tc.status, items[0].Status)
 		}
 	}
 }

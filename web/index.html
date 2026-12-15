@@ -1238,6 +1238,10 @@
         <div class="row row-wrap">
           <span class="logs-refresh" x-show="refreshedAt" x-text="'上次刷新 ' + refreshedAt"></span>
           <ui-date class="logs-range" mode="range" placeholder="记录日期" x-model="range" @input="go(1, size)"></ui-date>
+          <ui-select aria-label="状态筛选" x-model="statusFilter">
+            <option value="">全部状态</option>
+            <template x-for="[value, meta] in statusOptions" :key="value"><option :value="value" x-text="meta.label"></option></template>
+          </ui-select>
           <label class="check-row"><input type="checkbox" class="toggle toggle-sm" x-model="auto">自动刷新</label>
           <ui-select x-model="interval" :disabled="!auto">
             <template x-for="value in ['3', '5', '10', '30', '60']" :key="value"><option :value="value" x-text="value + ' 秒'"></option></template>

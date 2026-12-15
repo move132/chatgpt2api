@@ -20,7 +20,7 @@ type Log struct {
 
 func (Log) TableName() string { return "logs" }
 
-func (r *Repository) Logs(ctx context.Context, startDate string, endDate string, page int, pageSize int) ([]Log, int64, error) {
+func (r *Repository) Logs(ctx context.Context, startDate string, endDate string, status string, page int, pageSize int) ([]Log, int64, error) {
 	db := r.db.WithContext(ctx).Model(&Log{})
 	if startDate != "" {
 		db = db.Where("time >= ?", startDate)
@@ -31,6 +31,9 @@ func (r *Repository) Logs(ctx context.Context, startDate string, endDate string,
 			return nil, 0, err
 		}
 		db = db.Where("time < ?", end.AddDate(0, 0, 1).Format("2006-01-02"))
+	}
+	if status != "" {
+		db = db.Where("status = ?", status)
 	}
 	var total int64
 	if err := db.Count(&total).Error; err != nil {

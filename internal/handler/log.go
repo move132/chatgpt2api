@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"net/http"
+	"strings"
 	"time"
+
 	"github.com/basketikun/chatgpt2api/internal/repository"
 	"github.com/basketikun/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
-	"net/http"
 )
 
 type LogHandler struct{ service *service.LogService }
@@ -18,7 +20,7 @@ func (h *LogHandler) RegisterRoutes(router *gin.RouterGroup) {
 func (h *LogHandler) list(c *gin.Context) {
 	page, size := intQuery(c.Query("page"), 1), intQuery(c.Query("page_size"), 20)
 	page, size = max(page, 1), min(max(size, 1), 100)
-	items, total, err := h.service.List(c.Request.Context(), c.Query("start_date"), c.Query("end_date"), page, size)
+	items, total, err := h.service.List(c.Request.Context(), c.Query("start_date"), c.Query("end_date"), strings.TrimSpace(c.Query("status")), page, size)
 	now := time.Now().UTC()
 	result := make([]LogResponse, 0, len(items))
 	for _, item := range items {
