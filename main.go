@@ -29,64 +29,18 @@ func main() {
 		log.Fatal(err)
 	}
 	defer repo.Close()
-	proxyService := service.NewProxyService(cfg)
-	accountService := service.NewAccountService(repo, proxyService)
-	imageService := service.NewImageService(repo, cfg)
-	logService := service.NewLogService(repo)
-	conversationService := service.NewConversationService(repo)
-	catalogService := service.NewCatalogService(accountService, proxyService, cfg)
-	aiService := service.NewAIService(accountService, catalogService, imageService, logService, proxyService, cfg)
-	audioService := service.NewAudioService(accountService, logService, proxyService, cfg)
-	authService := service.NewAuthService(repo, cfg.APIKey)
-	taskService := service.NewTaskService(repo, aiService, cfg)
-	authHandler := handler.NewAuthHandler(authService, cfg.Version)
-	systemHandler := handler.NewSystemHandler(cfg, proxyService, aiService)
+	hub := service.NewHub(cfg, repo)
+	hub.Start(ctx)
 	engine := gin.New()
-	engine.Use(gin.Recovery(), handler.CORS, handler.LimitBody(cfg))
-	authHandler.RegisterLogin(engine)
-	systemHandler.RegisterVersion(engine)
-	imageHandler := handler.NewImageHandler(imageService)
-	imageHandler.RegisterPublic(engine)
-	taskHandler := handler.NewTaskHandler(taskService)
-	identity := handler.Identity(authService)
-	api := engine.Group("/api", identity)
-	handler.NewConversationHandler(conversationService).RegisterRoutes(api)
-	taskHandler.RegisterRoutes(api)
-	admin := engine.Group("/api", identity, handler.Admin)
-	handler.NewAccountHandler(accountService).RegisterRoutes(admin)
-	authHandler.RegisterRoutes(admin)
-	systemHandler.RegisterRoutes(admin)
-	handler.NewOAuthHandler(service.NewOAuthService(proxyService), accountService).RegisterRoutes(admin)
-	handler.NewSourceHandler(service.NewSourceService(repo, accountService, proxyService)).RegisterRoutes(admin)
-	imageHandler.RegisterRoutes(admin)
-	handler.NewLogHandler(logService).RegisterRoutes(admin)
-	handler.NewOverviewHandler(service.NewOverviewService(repo)).RegisterRoutes(admin)
-	v1 := engine.Group("/v1", identity)
-	handler.NewCatalogHandler(catalogService, cfg).RegisterRoutes(v1)
-	handler.NewAIHandler(aiService, logService).RegisterRoutes(v1)
-	handler.NewAudioHandler(audioService, logService).RegisterRoutes(v1)
-	engine.NoRoute(handler.Static("web"))
-	started := time.Now().UTC()
-	if err := repo.FailRunningLogs(ctx, started); err != nil {
-		log.Printf("恢复中断的调用日志失败: %v", err)
-	}
-	if err := repo.FailRunningTasks(ctx, started); err != nil {
-		log.Printf("恢复中断的任务失败: %v", err)
-	}
-	if err := repo.ResetAccountImageInflight(ctx); err != nil {
-		log.Printf("重置账号图片并发计数失败: %v", err)
-	}
-
-	scheduler := service.NewScheduler(accountService, imageService, taskService, logService, cfg)
-	scheduler.Run(ctx)
-	server := &http.Server{Addr: net.JoinHostPort(cfg.Bind, cfg.Port), Handler: engine, ReadHeaderTimeout: 10 * time.Second}
+	handler.Register(engine, hub)
+	srv := &http.Server{Addr: net.JoinHostPort(cfg.Bind, cfg.Port), Handler: engine, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		server.Shutdown(shutdown)
+		_ = srv.Shutdown(sctx)
 	}()
-	if err = server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+	if err = srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 }

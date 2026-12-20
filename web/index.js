@@ -5,6 +5,10 @@ import { EventSourceParserStream } from "eventsource-parser/stream";
 /* ---------- 请求与登录态 ---------- */
 const SESSION_KEY = "chatgpt2api_session";
 const THEME_KEY = "chatgpt2api_theme";
+const clone = (v) => JSON.parse(JSON.stringify(v));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clampPage = (p, size, total) => Math.min(Math.max(1, p), Math.max(1, Math.ceil(total / Math.max(1, size))));
+const slicePage = (list, p, size) => { const sp = clampPage(p, size, list.length); return list.slice((sp - 1) * size, sp * size); };
 
 function applyTheme(dark) {
   document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -12,529 +16,377 @@ function applyTheme(dark) {
 }
 
 const session = {
-  get: () => JSON.parse(localStorage.getItem(SESSION_KEY)),
-  set: (value) => localStorage.setItem(SESSION_KEY, JSON.stringify(value)),
+  get() { try { return JSON.parse(localStorage.getItem(SESSION_KEY)); } catch { return null; } },
+  set: (v) => localStorage.setItem(SESSION_KEY, JSON.stringify(v)),
   clear: () => localStorage.removeItem(SESSION_KEY),
 };
 
-function errorText(value) {
-  if (typeof value === "string") return value;
-  if (!value || typeof value !== "object") return "";
-  return typeof value.message === "string" ? value.message : errorText(value.error);
-}
+const errorText = (v) => typeof v === "string" ? v : v && typeof v === "object" ? (typeof v.message === "string" ? v.message : errorText(v.error)) : "";
 
 async function send(path, { method = "GET", body, headers = {}, key = session.get()?.key, signal } = {}) {
   const json = body !== undefined && !(body instanceof FormData);
-  const response = await fetch(path, {
-    method,
-    signal,
+  const res = await fetch(path, {
+    method, signal,
     headers: { ...(key ? { Authorization: `Bearer ${key}` } : {}), ...(json ? { "Content-Type": "application/json" } : {}), ...headers },
     body: json ? JSON.stringify(body) : body,
   });
-  if (response.status === 401 && path !== "/auth/login") {
+  if (res.status === 401 && path !== "/auth/login") {
     session.clear();
     location.replace("/login");
     return new Promise(() => {});
   }
-  if (!response.ok) {
-    const payload = await response.json().catch(() => ({}));
-    throw new Error(errorText(payload.detail) || errorText(payload.error) || payload.message || `请求失败（${response.status}）`);
+  if (!res.ok) {
+    const p = await res.json().catch(() => ({}));
+    throw new Error(errorText(p.detail) || errorText(p.error) || p.message || `请求失败（${res.status}）`);
   }
-  return response;
+  return res;
 }
 
-/** 发送请求并解析 JSON 响应；options 支持 method / body / headers / key / signal。 */
-async function api(path, options) {
-  return (await send(path, options)).json();
-}
-
-/** 获取二进制响应，用于音频与压缩包下载。 */
+async function api(path, options) { return (await send(path, options)).json(); }
 api.blob = async (path, options) => (await send(path, options)).blob();
-
-/** 以 SSE 方式读取流式响应，逐条回调解析后的事件。 */
 api.stream = async (path, body, onEvent) => {
-  const response = await send(path, { method: "POST", body });
-  const reader = response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream()).getReader();
+  const res = await send(path, { method: "POST", body });
+  const reader = res.body.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream()).getReader();
   while (true) {
     const { done, value } = await reader.read();
     if (done || value.data === "[DONE]") return;
-    const event = JSON.parse(value.data);
-    if (event.error) throw new Error(errorText(event.error));
-    onEvent(event);
+    const ev = JSON.parse(value.data);
+    if (ev.error) throw new Error(errorText(ev.error));
+    onEvent(ev);
   }
 };
 
-/* ---------- 通用函数与组件 ---------- */
-/* ---------- 格式化 ---------- */
-const fmtTime = (value) => value ? dayjs(value).format("YYYY-MM-DD HH:mm:ss") : "—";
-const fmtShort = (value) => value ? dayjs(value).format("MM-DD HH:mm") : "—";
-const fmtNumber = (value) => new Intl.NumberFormat("zh-CN").format(value);
-
-function fmtBytes(bytes) {
-  const index = bytes === 0 ? 0 : Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), 4);
-  return `${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 }).format(bytes / 1024 ** index)} ${["B", "KB", "MB", "GB", "TB"][index]}`;
+/* ---------- 格式化与文件工具 ---------- */
+const fmtTime = (v) => v ? dayjs(v).format("YYYY-MM-DD HH:mm:ss") : "—";
+const fmtShort = (v) => v ? dayjs(v).format("MM-DD HH:mm") : "—";
+const nfInt = new Intl.NumberFormat("zh-CN");
+const nfDec = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
+const fmtNumber = (v) => nfInt.format(v ?? 0);
+function fmtBytes(b) {
+  const n = Math.max(0, Number(b) || 0);
+  const i = n === 0 ? 0 : Math.min(Math.floor(Math.log(n) / Math.log(1024)), 4);
+  return `${nfDec.format(n / 1024 ** i)} ${["B", "KB", "MB", "GB", "TB"][i]}`;
 }
+const fmtDuration = (ms) => typeof ms !== "number" ? "—" : ms < 1000 ? `${ms} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60000)}m ${Math.floor(ms % 60000 / 1000)}s`;
 
-function fmtDuration(ms) {
-  if (typeof ms !== "number") return "—";
-  if (ms < 1000) return `${ms} ms`;
-  if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`;
-  return `${Math.floor(ms / 60000)}m ${Math.floor(ms % 60000 / 1000)}s`;
-}
-
-/* ---------- 文件与下载 ---------- */
 const readDataUrl = (file) => new Promise((resolve, reject) => {
-  const reader = new FileReader();
-  reader.onload = () => resolve(reader.result);
-  reader.onerror = () => reject(reader.error);
-  reader.readAsDataURL(file);
+  const r = new FileReader();
+  r.onload = () => resolve(r.result);
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(file);
 });
-
 async function urlToFile(url, name) {
   const blob = await (await fetch(url)).blob();
   return new File([blob], name, { type: blob.type });
 }
-
 function saveBlob(blob, name) {
   const url = URL.createObjectURL(blob);
-  const link = Object.assign(document.createElement("a"), { href: url, download: name });
-  document.body.append(link);
-  link.click();
-  link.remove();
+  const a = Object.assign(document.createElement("a"), { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
-
-/** 生成唯一 ID。crypto.randomUUID 只在安全上下文（HTTPS、localhost）可用，HTTP 访问时降级。 */
 function uid() {
   if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
-  const bytes = new Uint8Array(16);
-  if (globalThis.crypto?.getRandomValues) crypto.getRandomValues(bytes);
-  else for (let index = 0; index < bytes.length; index++) bytes[index] = Math.floor(Math.random() * 256);
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  const b = new Uint8Array(16);
+  if (globalThis.crypto?.getRandomValues) crypto.getRandomValues(b);
+  else for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
-
-/** 复制文本。navigator.clipboard 同样只在安全上下文可用，HTTP 访问时退回 execCommand。 */
 async function writeClipboard(text) {
   if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return;
-    } catch {
-      // 权限被拒或页面不是安全上下文时退回下面的兜底方案
-    }
+    try { await navigator.clipboard.writeText(text); return; } catch {}
   }
-  const area = Object.assign(document.createElement("textarea"), { value: text });
-  area.setAttribute("readonly", "");
-  area.style.position = "fixed";
-  area.style.opacity = "0";
-  document.body.append(area);
-  area.select();
-  const copied = document.execCommand("copy");
-  area.remove();
-  if (!copied) throw new Error("当前浏览器不支持复制，请手动选择文本复制");
+  const el = Object.assign(document.createElement("textarea"), { value: text });
+  el.setAttribute("readonly", "");
+  Object.assign(el.style, { position: "fixed", opacity: "0" });
+  document.body.append(el);
+  el.select();
+  const ok = document.execCommand("copy");
+  el.remove();
+  if (!ok) throw new Error("当前浏览器不支持复制，请手动选择文本复制");
 }
 
-/* ---------- 反馈 ---------- */
-/** 只在失败、需要等待或需要用户处理时调用，成功状态由界面变化体现。 */
 function toast(text, type = "error", icon = "") {
   const store = Alpine.store("toast");
   const item = { id: uid(), text, type, icon };
   store.items.push(item);
-  setTimeout(() => store.items.splice(store.items.indexOf(item), 1), type === "error" ? 6000 : 4000);
+  setTimeout(() => { const idx = store.items.indexOf(item); if (idx >= 0) store.items.splice(idx, 1); }, type === "error" ? 6000 : 4000);
 }
-
-/** 确认弹窗，返回用户是否确认。 */
-function confirmDialog({ title, text = "", ok = "确认", danger = true }) {
-  return new Promise((resolve) => Object.assign(Alpine.store("confirm"), { open: true, title, text, ok, danger, resolve }));
-}
-
-/** 打开全屏图片查看器，images 为 { src, meta } 数组。 */
-function lightbox(images, index) {
-  Object.assign(Alpine.store("lightbox"), { images, index, zoom: false, open: true });
-}
-
-/** 复制文本，并让触发元素短暂高亮作为反馈。 */
+const confirmDialog = ({ title, text = "", ok = "确认", danger = true }) => new Promise((resolve) => Object.assign(Alpine.store("confirm"), { open: true, title, text, ok, danger, resolve }));
+const lightbox = (images, index) => Object.assign(Alpine.store("lightbox"), { images, index, zoom: false, open: true });
 async function copyText(text, el) {
   await writeClipboard(text);
   el.animate([{ background: "var(--color-success-soft)" }, { background: "transparent" }], { duration: 800 });
 }
 
-let markdownLib;
-/** Markdown 渲染：按需加载 marked 与 DOMPurify。 */
-async function markdown(text) {
-  markdownLib ??= Promise.all([import("marked"), import("dompurify")]);
-  const [{ marked }, { default: purify }] = await markdownLib;
-  return purify.sanitize(marked.parse(text, { breaks: true }));
+let mdReady, mdPromise;
+function renderMarkdown([marked, purify], text) {
+  const html = purify.sanitize(marked.parse(String(text ?? ""), { breaks: true }));
+  return html.replace(/<a href="(https?:\/\/)/g, '<a target="_blank" rel="noreferrer" href="$1');
+}
+function markdown(text) {
+  if (mdReady) return renderMarkdown(mdReady, text);
+  mdPromise ??= Promise.all([import("marked"), import("dompurify")]).then(([{ marked }, { default: purify }]) => (mdReady = [marked, purify]));
+  return mdPromise.then((libs) => renderMarkdown(libs, text));
 }
 
 /* ---------- Web Components ---------- */
 customElements.define("ui-icon", class extends HTMLElement {
   static observedAttributes = ["name"];
-  attributeChangedCallback() {
-    this.innerHTML = `<svg aria-hidden="true"><use href="#${this.getAttribute("name")}"></use></svg>`;
-  }
+  attributeChangedCallback() { this.innerHTML = `<svg aria-hidden="true"><use href="#${this.getAttribute("name")}"></use></svg>`; }
 });
 
-/** 把浮层定位到触发按钮下方，空间不足时改为上方。 */
-function anchor(button, panel, height) {
-  const rect = button.getBoundingClientRect();
-  const above = rect.bottom + height > innerHeight && rect.top > height;
-  Object.assign(panel.style, { minWidth: `${rect.width}px`, left: `${Math.min(rect.left, innerWidth - panel.offsetWidth - 8)}px`, top: above ? "auto" : `${rect.bottom + 4}px`, bottom: above ? `${innerHeight - rect.top + 4}px` : "auto" });
+function anchor(btn, panel, h) {
+  const r = btn.getBoundingClientRect();
+  const above = r.bottom + h > innerHeight && r.top > h;
+  Object.assign(panel.style, { minWidth: `${r.width}px`, left: `${Math.max(8, Math.min(r.left, innerWidth - panel.offsetWidth - 8))}px`, top: above ? "auto" : `${r.bottom + 4}px`, bottom: above ? `${innerHeight - r.top + 4}px` : "auto" });
 }
 
-/** 模型标签：显示 GPT 图标与模型名称，点击复制。 */
 customElements.define("ui-model", class extends HTMLElement {
   static observedAttributes = ["name"];
   attributeChangedCallback() {
     const name = this.getAttribute("name");
     this.innerHTML = `<button type="button" class="model-chip" title="点击复制"><ui-icon name="openai" class="icon-sm"></ui-icon><span class="truncate"></span></button>`;
     this.querySelector("span").textContent = name;
-    this.firstChild.onclick = () => writeClipboard(name).then(() => toast(`已复制 ${name}`, "success", "openai"), (error) => toast(error.message));
+    this.firstChild.onclick = () => writeClipboard(name).then(() => toast(`已复制 ${name}`, "success", "openai"), (e) => toast(e.message));
   }
 });
 
-/**
- * 下拉选择：替代浏览器原生选择面板。用法 <ui-select x-model="value"><option value="a">A</option></ui-select>，
- * 选项可由 x-for 生成；支持 placeholder、disabled、variant="ghost"、block 类，以及 multiple（值为数组，可多选）。
- */
 customElements.define("ui-select", class extends HTMLElement {
   static observedAttributes = ["disabled", "placeholder"];
   #value = "";
-
   connectedCallback() {
     if (this.button) return;
     this.button = Object.assign(document.createElement("button"), { type: "button" });
-    this.label = document.createElement("span");
-    this.label.className = "truncate";
-    this.button.append(this.label, Object.assign(document.createElement("ui-icon"), { className: "icon-sm text-subtle" }));
-    this.button.lastChild.setAttribute("name", "chevron-down");
+    this.label = Object.assign(document.createElement("span"), { className: "truncate" });
+    const chev = Object.assign(document.createElement("ui-icon"), { className: "icon-sm text-subtle" });
+    chev.setAttribute("name", "chevron-down");
+    this.button.append(this.label, chev);
     this.panel = Object.assign(document.createElement("div"), { className: "dropdown-popover", popover: "auto" });
     this.append(this.button, this.panel);
     this.button.addEventListener("click", () => this.panel.togglePopover() && anchor(this.button, this.panel, 320));
-    new MutationObserver((records) => records.some((record) => !this.button.contains(record.target) && !this.panel.contains(record.target)) && this.render()).observe(this, { childList: true, subtree: true, characterData: true, attributeFilter: ["value"] });
+    new MutationObserver((recs) => recs.some((r) => !this.button.contains(r.target) && !this.panel.contains(r.target)) && this.render()).observe(this, { childList: true, subtree: true, characterData: true, attributeFilter: ["value"] });
     this.render();
   }
-
-  attributeChangedCallback() {
-    if (this.button) this.render();
+  attributeChangedCallback() { if (this.button) this.render(); }
+  get value() { return this.#value; }
+  set value(v) { this.#value = v; if (this.button) this.render(); }
+  get options() { return [...this.querySelectorAll(":scope > option")]; }
+  icon(name = this.getAttribute("icon"), cls = "icon-sm") {
+    const el = Object.assign(document.createElement("ui-icon"), { className: cls });
+    el.setAttribute("name", name);
+    return el;
   }
-
-  get value() {
-    return this.#value;
-  }
-
-  set value(value) {
-    this.#value = value;
-    if (this.button) this.render();
-  }
-
-  get options() {
-    return [...this.querySelectorAll(":scope > option")];
-  }
-
-  icon() {
-    const icon = Object.assign(document.createElement("ui-icon"), { className: "icon-sm" });
-    icon.setAttribute("name", this.getAttribute("icon"));
-    return icon;
-  }
-
   render() {
-    const multiple = this.hasAttribute("multiple");
-    const values = Array.isArray(this.#value) ? this.#value : [];
-    const selected = (option) => multiple ? values.includes(option.value) : option.value === String(this.#value);
-    const current = this.options.find(selected);
-    this.label.textContent = multiple ? this.options.filter(selected).map((option) => option.textContent).join(" · ") || this.getAttribute("placeholder") : current ? current.textContent : this.getAttribute("placeholder");
-    if (current && this.hasAttribute("icon")) this.label.prepend(this.icon());
-    this.label.classList.toggle("text-subtle", !current);
+    const multi = this.hasAttribute("multiple");
+    const vals = Array.isArray(this.#value) ? this.#value : [];
+    const sel = (o) => multi ? vals.includes(o.value) : o.value === String(this.#value);
+    const cur = this.options.find(sel);
+    this.label.textContent = multi ? this.options.filter(sel).map((o) => o.textContent).join(" · ") || this.getAttribute("placeholder") : cur ? cur.textContent : this.getAttribute("placeholder");
+    if (cur && this.hasAttribute("icon")) this.label.prepend(this.icon());
+    this.label.classList.toggle("text-subtle", !cur);
     this.button.disabled = this.hasAttribute("disabled");
-    this.panel.replaceChildren(...this.options.map((option) => {
-      const item = Object.assign(document.createElement("button"), { type: "button", className: "dropdown-option", textContent: option.textContent });
-      if (this.hasAttribute("icon")) item.prepend(this.icon());
-      if (multiple) {
-        const check = Object.assign(document.createElement("ui-icon"), { className: "icon-sm dropdown-check" });
-        check.setAttribute("name", "check");
-        item.prepend(check);
-      }
-      item.setAttribute("aria-selected", selected(option));
-      item.addEventListener("click", () => {
-        if (multiple) {
-          const next = values.includes(option.value) ? values.filter((value) => value !== option.value) : this.options.map((item) => item.value).filter((value) => value === option.value || values.includes(value));
+    this.panel.replaceChildren(...this.options.map((o) => {
+      const it = Object.assign(document.createElement("button"), { type: "button", className: "dropdown-option", textContent: o.textContent });
+      if (this.hasAttribute("icon")) it.prepend(this.icon());
+      if (multi) it.prepend(this.icon("check", "icon-sm dropdown-check"));
+      it.setAttribute("aria-selected", sel(o));
+      it.addEventListener("click", () => {
+        if (multi) {
+          const next = vals.includes(o.value) ? vals.filter((v) => v !== o.value) : this.options.map((x) => x.value).filter((v) => v === o.value || vals.includes(v));
           if (!next.length) return;
           this.#value = next;
         } else {
-          this.#value = option.value;
+          this.#value = o.value;
           this.panel.hidePopover();
         }
         this.render();
-        const detail = this.#value;
-        this.dispatchEvent(new CustomEvent("input", { detail, bubbles: true }));
-        this.dispatchEvent(new CustomEvent("change", { detail, bubbles: true }));
+        this.dispatchEvent(new CustomEvent("input", { detail: this.#value, bubbles: true }));
+        this.dispatchEvent(new CustomEvent("change", { detail: this.#value, bubbles: true }));
       });
-      return item;
+      return it;
     }));
   }
 });
 
-/**
- * 分页：<ui-pager :page="page" :size="size" :total="total" @change="...">，
- * 居中显示总条数、当前页 / 总页数与每页数量，change 事件 detail 为 { page, size }。
- */
 customElements.define("ui-pager", class extends HTMLElement {
   static observedAttributes = ["page", "size", "total", "sizes"];
-
+  #queued = false;
   attributeChangedCallback() {
-    const page = Number(this.getAttribute("page"));
-    const size = Number(this.getAttribute("size"));
-    const total = Number(this.getAttribute("total"));
+    if (this.#queued) return;
+    this.#queued = true;
+    queueMicrotask(() => { this.#queued = false; if (this.isConnected) this.render(); });
+  }
+  render() {
+    const size = Math.max(1, Number(this.getAttribute("size")) || 10);
+    const total = Math.max(0, Number(this.getAttribute("total")) || 0);
     const pages = Math.max(1, Math.ceil(total / size));
+    const page = clampPage(Number(this.getAttribute("page")) || 1, size, total);
     const sizes = (this.getAttribute("sizes") || "10,20,50,100").split(",");
-    this.innerHTML = `
-      <span>共 ${fmtNumber(total)} 条</span>
+    this.innerHTML = `<span>共 ${fmtNumber(total)} 条</span>
       <button type="button" class="btn btn-ghost btn-xs btn-square" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""} aria-label="上一页"><ui-icon name="chevron-left" class="icon-sm"></ui-icon></button>
       <span class="num">${page} / ${pages}</span>
       <button type="button" class="btn btn-ghost btn-xs btn-square" data-page="${page + 1}" ${page >= pages ? "disabled" : ""} aria-label="下一页"><ui-icon name="chevron-right" class="icon-sm"></ui-icon></button>
-      <ui-select variant="ghost">${sizes.map((item) => `<option value="${item}">${item} 条/页</option>`).join("")}</ui-select>`;
-    const select = this.querySelector("ui-select");
-    select.value = String(size);
-    select.addEventListener("change", (event) => {
-      event.stopPropagation();
-      this.emit(1, Number(event.detail));
-    });
-    this.querySelectorAll("[data-page]").forEach((button) => button.addEventListener("click", () => this.emit(Number(button.dataset.page), size)));
+      <ui-select variant="ghost">${sizes.map((s) => `<option value="${s}">${s} 条/页</option>`).join("")}</ui-select>`;
+    const sel = this.querySelector("ui-select");
+    sel.value = String(size);
+    sel.addEventListener("change", (e) => { e.stopPropagation(); this.emit(1, Number(e.detail)); });
+    this.querySelectorAll("[data-page]").forEach((b) => b.addEventListener("click", () => this.emit(Number(b.dataset.page), size)));
   }
-
-  emit(page, size) {
-    this.dispatchEvent(new CustomEvent("change", { detail: { page, size } }));
-  }
+  emit(page, size) { this.dispatchEvent(new CustomEvent("change", { detail: { page, size } })); }
 });
 
-/**
- * 日期选择：原生实现的日历浮层，周一开始。mode="range" 时 x-model 值为 [开始, 结束]，否则为单个日期（YYYY-MM-DD）；未选择时为空。
- */
 customElements.define("ui-date", class extends HTMLElement {
   #value = "";
-
   connectedCallback() {
     if (this.button) return;
     this.range = this.getAttribute("mode") === "range";
     this.button = Object.assign(document.createElement("button"), { type: "button" });
     this.panel = Object.assign(document.createElement("div"), { className: "dropdown-popover date-panel", popover: "auto" });
     this.append(this.button, this.panel);
-    this.button.addEventListener("click", (event) => event.target.closest("[data-clear]") ? this.pick(this.range ? [] : "") : this.panel.togglePopover() && anchor(this.button, this.panel, 320));
-    this.panel.addEventListener("beforetoggle", (event) => {
-      if (event.newState !== "open") return;
+    this.button.addEventListener("click", (e) => e.target.closest("[data-clear]") ? this.pick(this.range ? [] : "") : this.panel.togglePopover() && anchor(this.button, this.panel, 320));
+    this.panel.addEventListener("beforetoggle", (e) => {
+      if (e.newState !== "open") return;
       const first = [this.#value].flat()[0];
       this.month = (first ? dayjs(first) : dayjs()).startOf("month");
       this.start = "";
       this.renderPanel();
     });
-    this.panel.addEventListener("click", (event) => {
-      const step = event.target.closest("[data-step]");
-      const day = event.target.closest("[data-day]")?.dataset.day;
-      if (step) {
-        this.month = this.month.add(Number(step.dataset.step), "month");
-        this.renderPanel();
-      } else if (day && this.range && !this.start) {
-        this.start = this.hover = day;
-        this.renderPanel();
-      } else if (day) {
-        this.pick(this.range ? [this.start, day].sort() : day);
-      }
+    this.panel.addEventListener("click", (e) => {
+      const step = e.target.closest("[data-step]"), day = e.target.closest("[data-day]")?.dataset.day;
+      if (step) { this.month = this.month.add(Number(step.dataset.step), "month"); this.renderPanel(); }
+      else if (day && this.range && !this.start) { this.start = this.hover = day; this.renderPanel(); }
+      else if (day) this.pick(this.range ? [this.start, day].sort() : day);
     });
-    this.panel.addEventListener("mouseover", (event) => {
-      const day = event.target.closest("[data-day]")?.dataset.day;
-      if (!this.start || !day || day === this.hover) return;
-      this.hover = day;
-      this.renderPanel();
+    this.panel.addEventListener("mouseover", (e) => {
+      const day = e.target.closest("[data-day]")?.dataset.day;
+      if (this.start && day && day !== this.hover) { this.hover = day; this.renderPanel(); }
     });
     this.render();
   }
-
-  get value() {
-    return this.#value;
-  }
-
-  set value(value) {
-    this.#value = value;
-    if (this.button) this.render();
-  }
-
-  pick(value) {
-    this.#value = value;
+  get value() { return this.#value; }
+  set value(v) { this.#value = v; if (this.button) this.render(); }
+  pick(v) {
+    this.#value = v;
     this.render();
     this.panel.hidePopover();
-    this.dispatchEvent(new CustomEvent("input", { detail: value, bubbles: true }));
+    this.dispatchEvent(new CustomEvent("input", { detail: v, bubbles: true }));
+    this.dispatchEvent(new CustomEvent("change", { detail: v, bubbles: true }));
   }
-
   render() {
-    const text = [this.#value].flat().join(" 至 ");
+    const text = [this.#value].flat().filter(Boolean).join(" 至 ");
     this.button.innerHTML = `<ui-icon name="calendar-days" class="icon-sm text-subtle"></ui-icon><span class="grow truncate${text ? "" : " text-subtle"}">${text || this.getAttribute("placeholder")}</span>${text ? `<span class="date-clear" data-clear role="button" aria-label="清除日期"><ui-icon name="x" class="icon-sm"></ui-icon></span>` : ""}`;
   }
-
   renderPanel() {
-    const picked = [this.#value].flat();
+    const picked = [this.#value].flat().filter(Boolean);
     const [from, to] = this.start ? [this.start, this.hover].sort() : [picked[0], picked.at(-1)];
-    const today = dayjs().format("YYYY-MM-DD");
-    const begin = this.month.subtract((this.month.day() + 6) % 7, "day");
-    const days = Array.from({ length: 42 }, (_, index) => begin.add(index, "day")).map((day) => {
-      const key = day.format("YYYY-MM-DD");
-      const classes = [day.month() !== this.month.month() && "outside", key === today && "today", from && key >= from && key <= to && "in-range", (key === from || key === to) && "edge"].filter(Boolean).join(" ");
-      return `<button type="button" class="date-day ${classes}" data-day="${key}">${day.date()}</button>`;
-    });
-    this.panel.innerHTML = `
-      <div class="date-head">
-        <button type="button" class="btn btn-ghost btn-xs btn-square" data-step="-1" aria-label="上个月"><ui-icon name="chevron-left" class="icon-sm"></ui-icon></button>
-        <span class="num">${this.month.format("YYYY 年 M 月")}</span>
-        <button type="button" class="btn btn-ghost btn-xs btn-square" data-step="1" aria-label="下个月"><ui-icon name="chevron-right" class="icon-sm"></ui-icon></button>
-      </div>
-      <div class="date-grid">${["一", "二", "三", "四", "五", "六", "日"].map((name) => `<span class="date-week">${name}</span>`).join("")}${days.join("")}</div>`;
+    const today = dayjs().format("YYYY-MM-DD"), begin = this.month.subtract((this.month.day() + 6) % 7, "day");
+    const days = Array.from({ length: 42 }, (_, i) => begin.add(i, "day")).map((d) => {
+      const k = d.format("YYYY-MM-DD");
+      const cls = [d.month() !== this.month.month() && "outside", k === today && "today", from && k >= from && k <= to && "in-range", (k === from || k === to) && "edge"].filter(Boolean).join(" ");
+      return `<button type="button" class="date-day ${cls}" data-day="${k}">${d.date()}</button>`;
+    }).join("");
+    this.panel.innerHTML = `<div class="date-head"><button type="button" class="btn btn-ghost btn-xs btn-square" data-step="-1" aria-label="上个月"><ui-icon name="chevron-left" class="icon-sm"></ui-icon></button><span class="num">${this.month.format("YYYY 年 M 月")}</span><button type="button" class="btn btn-ghost btn-xs btn-square" data-step="1" aria-label="下个月"><ui-icon name="chevron-right" class="icon-sm"></ui-icon></button></div><div class="date-grid">${["一", "二", "三", "四", "五", "六", "日"].map((n) => `<span class="date-week">${n}</span>`).join("")}${days}</div>`;
   }
 });
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+Alpine.directive("modal", (el, { expression }, { evaluateLater, effect }) => {
+  const read = evaluateLater(expression);
+  effect(() => read((open) => open ? (!el.open && el.showModal()) : (el.open && el.close())));
+});
 
-/* ---------- 页面：login ---------- */
+/* ---------- 页面：login & overview ---------- */
 Alpine.data("login", () => ({
-  key: "",
-  visible: false,
-  loading: false,
-  error: "",
-
+  key: "", visible: false, loading: false, error: "",
   async submit() {
     this.loading = true;
     try {
       const data = await api("/auth/login", { method: "POST", body: {}, key: this.key });
       session.set({ key: this.key, role: data.role, name: data.name });
       this.$go("/");
-    } catch (error) {
-      this.error = error.message;
-    } finally {
-      this.loading = false;
-    }
+    } catch (e) { this.error = e.message; } finally { this.loading = false; }
   },
 }));
 
-/* ---------- 页面：overview ---------- */
+let chartLib;
 Alpine.data("overview", () => {
-  let chart;
-  const timers = {};
-
+  let chart, gone = false;
+  const timers = {}, seq = { calls: 0, system: 0 };
   return {
-    period: "24h",
-    calls: null,
-    system: null,
-    callsError: "",
-    systemError: "",
-    loading: false,
-    modelPage: 1,
-    modelSize: 8,
-
+    period: "24h", calls: null, system: null, callsError: "", systemError: "", loading: false, modelPage: 1, modelSize: 8,
     init() {
       this.poll("calls", 30000);
       this.poll("system", 5000);
       this.$watch("$store.app.dark", () => chart && this.calls && this.drawChart());
-      this.$watch("period", () => {
-        chart?.destroy();
-        chart = undefined;
-        this.calls = null;
-        this.modelPage = 1;
-        this.load("calls");
-      });
+      this.$watch("period", () => { chart?.destroy(); chart = undefined; this.calls = null; this.modelPage = 1; this.load("calls"); });
     },
-
-    destroy() {
-      Object.values(timers).forEach(clearTimeout);
-      chart?.destroy();
-      chart = undefined;
-    },
-
-    poll(kind, interval) {
+    destroy() { gone = true; Object.values(timers).forEach(clearTimeout); chart?.destroy(); chart = undefined; },
+    poll(kind, ms) {
       const tick = async () => {
         if (!document.hidden) await this.load(kind);
-        timers[kind] = setTimeout(tick, interval);
+        if (!gone) timers[kind] = setTimeout(tick, ms);
       };
       tick();
     },
-
     async load(kind) {
+      const id = ++seq[kind];
       try {
-        this[kind] = await api(kind === "calls" ? `/api/overview/calls?period=${this.period}` : "/api/overview/system");
+        const res = await api(kind === "calls" ? `/api/overview/calls?period=${this.period}` : "/api/overview/system");
+        if (gone || id !== seq[kind]) return;
+        this[kind] = res;
         this[`${kind}Error`] = "";
         if (kind === "calls") this.drawChart();
-      } catch (error) {
-        this[`${kind}Error`] = error.message;
-      }
+      } catch (e) { if (!gone && id === seq[kind]) this[`${kind}Error`] = e.message; }
     },
-
-    async refresh() {
-      this.loading = true;
-      await Promise.all([this.load("calls"), this.load("system")]);
-      this.loading = false;
-    },
-
-    rate: (value) => value === null ? "—" : `${value.toFixed(1)}%`,
-
+    async refresh() { this.loading = true; await Promise.all([this.load("calls"), this.load("system")]); this.loading = false; },
+    rate: (v) => v == null ? "—" : `${v.toFixed(1)}%`,
     get metrics() {
-      const { summary } = this.calls;
+      const { summary: s } = this.calls;
       return [
-        { label: "调用量", icon: "activity", value: fmtNumber(summary.total), meta: `成功 ${fmtNumber(summary.success)} · 失败 ${fmtNumber(summary.failed)}` },
-        { label: "成功率", icon: "circle-check", value: this.rate(summary.success_rate), meta: `已完成 ${fmtNumber(summary.success + summary.failed)}` },
-        { label: "进行中", icon: "loader-circle", value: fmtNumber(summary.running), meta: "尚未完成的调用" },
-        { label: "平均耗时", icon: "clock-3", value: summary.average_duration_ms === null ? "—" : `${(summary.average_duration_ms / 1000).toFixed(1)} s`, meta: "已完成调用" },
+        { label: "调用量", icon: "activity", value: fmtNumber(s.total), meta: `成功 ${fmtNumber(s.success)} · 失败 ${fmtNumber(s.failed)}` },
+        { label: "成功率", icon: "circle-check", value: this.rate(s.success_rate), meta: `已完成 ${fmtNumber(s.success + s.failed)}` },
+        { label: "进行中", icon: "loader-circle", value: fmtNumber(s.running), meta: "尚未完成的调用" },
+        { label: "平均耗时", icon: "clock-3", value: s.average_duration_ms == null ? "—" : `${(s.average_duration_ms / 1000).toFixed(1)} s`, meta: "已完成调用" },
       ];
     },
-
-    get pagedModels() {
-      return this.calls.models.slice((this.modelPage - 1) * this.modelSize, this.modelPage * this.modelSize);
-    },
-
+    get pagedModels() { return slicePage(this.calls.models, this.modelPage, this.modelSize); },
     get resources() {
-      const { memory, disk } = this.system ?? {};
+      const { memory: m, disk: d } = this.system ?? {};
       return [
-        { label: "本进程内存", icon: "memory-stick", tip: memory ? `本服务进程占用内存占系统总内存的比例；系统可用 ${fmtBytes(memory.available)}` : "本服务进程占用内存占系统总内存的比例", percent: memory?.process_percent, meta: memory ? `${fmtBytes(memory.process)} · 系统整体 ${memory.percent.toFixed(1)}%（${fmtBytes(memory.used)} / ${fmtBytes(memory.total)}）` : "—" },
-        { label: "磁盘", icon: "hard-drive", tip: disk ? `运行目录所在磁盘：${disk.path}` : "运行目录所在磁盘", percent: disk?.percent, meta: disk ? `${fmtBytes(disk.used)} / ${fmtBytes(disk.total)} · 剩余 ${fmtBytes(disk.free)}` : "—" },
+        { label: "本进程内存", icon: "memory-stick", tip: m ? `本服务进程占用内存占系统总内存的比例；系统可用 ${fmtBytes(m.available)}` : "本服务进程占用内存占系统总内存的比例", percent: m?.process_percent, meta: m ? `${fmtBytes(m.process)} · 系统整体 ${m.percent.toFixed(1)}%（${fmtBytes(m.used)} / ${fmtBytes(m.total)}）` : "—" },
+        { label: "磁盘", icon: "hard-drive", tip: d ? `运行目录所在磁盘：${d.path}` : "运行目录所在磁盘", percent: d?.percent, meta: d ? `${fmtBytes(d.used)} / ${fmtBytes(d.total)} · 剩余 ${fmtBytes(d.free)}` : "—" },
       ];
     },
-
     async drawChart() {
-      const { default: Chart } = await import("chart.js/auto");
+      chartLib ??= import("chart.js/auto");
+      const { default: Chart } = await chartLib;
       await this.$nextTick();
-      if (!this.calls || !this.$refs.trend) return;
-      const style = getComputedStyle(document.documentElement);
-      const token = (name) => style.getPropertyValue(name).trim();
-      const muted = token("--color-text-muted");
-      const grid = token("--chart-grid");
-      const labels = this.calls.trend.map((item) => dayjs(item.time).format(this.period === "24h" ? "HH:mm" : "MM-DD HH:mm"));
-      const datasets = [["success", "成功", "--chart-1"], ["failed", "失败", "--chart-2"], ["running", "进行中", "--chart-3"]].map(([key, label, color]) => ({
-        label,
-        data: this.calls.trend.map((item) => item[key]),
-        backgroundColor: token(color),
-        borderRadius: 4,
-        maxBarThickness: 20,
-        stack: "calls",
+      if (gone || !this.calls || !this.$refs.trend) return;
+      const st = getComputedStyle(document.documentElement), tok = (n) => st.getPropertyValue(n).trim();
+      const muted = tok("--color-text-muted"), grid = tok("--chart-grid");
+      const labels = this.calls.trend.map((it) => dayjs(it.time).format(this.period === "24h" ? "HH:mm" : "MM-DD HH:mm"));
+      const datasets = [["success", "成功", "--chart-1"], ["failed", "失败", "--chart-2"], ["running", "进行中", "--chart-3"]].map(([k, label, c]) => ({
+        label, data: this.calls.trend.map((it) => it[k]), backgroundColor: tok(c), borderRadius: 4, maxBarThickness: 20, stack: "calls",
       }));
       Chart.defaults.color = muted;
       if (chart) {
         Object.assign(chart.data, { labels, datasets });
-        chart.options.plugins.legend.labels.color = muted;
-        chart.options.scales.x.ticks.color = muted;
-        chart.options.scales.y.ticks.color = muted;
+        chart.options.plugins.legend.labels.color = chart.options.scales.x.ticks.color = chart.options.scales.y.ticks.color = muted;
         chart.options.scales.y.grid.color = grid;
         chart.update("none");
         return;
       }
-      Chart.defaults.font.family = token("--font-sans");
+      Chart.defaults.font.family = tok("--font-sans");
       Chart.defaults.font.size = 12;
       chart = new Chart(this.$refs.trend, {
-        type: "bar",
-        data: { labels, datasets },
+        type: "bar", data: { labels, datasets },
         options: {
-          maintainAspectRatio: false,
-          animation: false,
-          interaction: { mode: "index", intersect: false },
+          maintainAspectRatio: false, animation: false, interaction: { mode: "index", intersect: false },
           plugins: { legend: { position: "bottom", labels: { color: muted, boxWidth: 8, boxHeight: 8, usePointStyle: true, pointStyle: "rectRounded" } } },
           scales: {
             x: { stacked: true, grid: { display: false }, border: { display: false }, ticks: { color: muted, maxTicksLimit: 8, maxRotation: 0 } },
@@ -548,17 +400,14 @@ Alpine.data("overview", () => {
 
 /* ---------- 页面：chat ---------- */
 const progressLabels = { getting_account: "确认可用账号", uploading: "上传图片", bootstrapping: "预热首页", getting_token: "获取凭证", preparing_conversation: "准备会话", starting_generation: "启动生成", generating: "生成中", receiving_image: "接收图片" };
-const ratios = [["1:1", 1024, 1024, "square"], ["2:3", 1024, 1536, "rectangle-vertical"], ["3:2", 1536, 1024, "rectangle-horizontal"], ["3:4", 1024, 1365, "rectangle-vertical"], ["4:3", 1365, 1024, "rectangle-horizontal"], ["9:16", 1088, 1920, "rectangle-vertical"], ["16:9", 1920, 1088, "rectangle-horizontal"], ["auto", 1024, 1024, "image"]];
-const maxImageCount = 50;
-const countPresets = [1, 2, 4, 8];
-const clampCount = (value) => Math.min(maxImageCount, Math.max(1, Math.trunc(Number(value)) || 1));
-const running = (part) => part.status === "queued" || part.status === "running";
-const imagePart = (task, index, total, ratio) => ({ type: "image_task", task_id: String(task.id), index, total, ratio, status: task.status, progress: task.progress, elapsed_seconds: task.elapsed_seconds, duration_ms: task.duration_ms, url: task.results[0]?.url, error: task.error });
-const userContent = (text, images) => images.length ? [...(text ? [{ type: "text", text }] : []), ...images.map((image) => ({ type: "image_url", image_url: { url: image.url } }))] : text;
-const sizeOf = (settings) => settings.ratio === "auto" ? "auto" : ratios.find(([value]) => value === settings.ratio).slice(1, 3).join("x");
+const ratios = [["1:1", 1024, 1024], ["2:3", 1024, 1536], ["3:2", 1536, 1024], ["3:4", 1024, 1365], ["4:3", 1365, 1024], ["9:16", 1088, 1920], ["16:9", 1920, 1088], ["auto", 1024, 1024]];
+const maxImageCount = 50, countPresets = [1, 2, 4, 8];
+const clampCount = (v) => Math.min(maxImageCount, Math.max(1, Math.trunc(Number(v)) || 1));
+const running = (p) => p.status === "queued" || p.status === "running";
+const imagePart = (t, index, total, ratio) => ({ type: "image_task", task_id: String(t.id), index, total, ratio, status: t.status, progress: t.progress, elapsed_seconds: t.elapsed_seconds, duration_ms: t.duration_ms, url: t.results[0]?.url, size: t.results[0]?.size || 0, error: t.error });
+const userContent = (text, imgs) => imgs.length ? [...(text ? [{ type: "text", text }] : []), ...imgs.map((i) => ({ type: "image_url", image_url: { url: i.url } }))] : text;
+const sizeOf = (s) => s.ratio === "auto" ? "auto" : ratios.find(([v]) => v === s.ratio).slice(1, 3).join("x");
 const fromUrl = async (url, name) => ({ id: uid(), name, url, file: await urlToFile(url, name) });
-
-/** 创作模式：每个模式对应的记录类型，第一个为默认类型。 */
 const creationModes = [
   { value: "chat", label: "聊天", icon: "message-circle", types: ["chat"] },
   { value: "image", label: "生图", icon: "image", types: ["image"] },
@@ -569,163 +418,55 @@ const recordIcons = { chat: "message-circle", image: "image", speech: "audio-lin
 Alpine.data("chat", () => {
   const retrying = new Set();
   let followed, recorder;
-
   return {
-    modes: creationModes,
-    recordIcons,
+    modes: creationModes, recordIcons, ratios, maxImageCount, countPresets, progressLabels,
     efforts: [["", "默认思考"], ["low", "低思考"], ["medium", "中思考"], ["high", "高思考"], ["xhigh", "超高思考"]],
-    voices: [
-      ["juniper", "Juniper · 开朗轻快"],
-      ["maple", "Maple · 欢快直率"],
-      ["cove", "Cove · 沉稳直接"],
-      ["breeze", "Breeze · 生动真诚"],
-      ["orbit", "Spruce · 平静笃定"],
-      ["glimmer", "Sol · 机敏松弛"],
-      ["ember", "Ember · 自信乐观"],
-      ["fathom", "Arbor · 随和百搭"],
-      ["vale", "Vale · 明亮好奇"],
-    ],
+    voices: [["juniper", "Juniper · 开朗轻快"], ["maple", "Maple · 欢快直率"], ["cove", "Cove · 沉稳直接"], ["breeze", "Breeze · 生动真诚"], ["orbit", "Spruce · 平静笃定"], ["glimmer", "Sol · 机敏松弛"], ["ember", "Ember · 自信乐观"], ["fathom", "Arbor · 随和百搭"], ["vale", "Vale · 明亮好奇"]],
     formats: [["mp3", "MP3"], ["opus", "Opus"], ["aac", "AAC"], ["flac", "FLAC"], ["wav", "WAV"]],
-    ratios,
-    maxImageCount,
-    countPresets,
-    progressLabels,
-    mode: "chat",
-    type: "chat",
-    list: [],
-    loaded: {},
-    activeId: null,
-    models: ["auto"],
-    model: "auto",
-    imageModels: [],
-    effort: "",
-    webSearch: false,
-    voice: "cove",
-    format: "mp3",
-    audio: null,
-    recording: false,
-    quota: null,
-    settings: { ratio: "1:1", count: 1 },
-    input: "",
-    images: [],
-    loading: false,
-    error: "",
-    sideOpen: false,
-    gone: false,
-    polling: new Set(),
+    mode: "chat", type: "chat", list: [], loaded: {}, activeId: null, models: ["auto"], model: "auto", imageModels: [],
+    effort: "", webSearch: false, voice: "cove", format: "mp3", audio: null, recording: false, quota: null,
+    settings: { ratio: "1:1", count: 1 }, input: "", images: [], loading: false, error: "", sideOpen: false, gone: false, polling: new Set(),
 
     init() {
-      api("/v1/models").then((result) => {
-        const ids = [...new Set(result.data.map((item) => item.id))];
-        this.models = [...new Set(["auto", ...result.data.filter((item) => item.type !== "image").map((item) => item.id)])];
-        this.imageModels = result.data.filter((item) => item.type === "image").map((item) => item.id);
-      }).catch((error) => this.error = error.message);
-      api("/api/conversations").then((result) => this.list = result).catch((error) => this.error = error.message);
+      api("/v1/models").then((r) => {
+        this.models = [...new Set(["auto", ...r.data.filter((m) => m.type !== "image").map((m) => m.id)])];
+        this.imageModels = r.data.filter((m) => m.type === "image").map((m) => m.id);
+      }).catch((e) => (this.error = e.message));
+      api("/api/conversations").then((r) => (this.list = r)).catch((e) => (this.error = e.message));
       this.loadQuota();
     },
-
-    destroy() {
-      this.gone = true;
-      recorder?.stream.getTracks().forEach((track) => track.stop());
-    },
-
+    destroy() { this.gone = true; recorder?.stream.getTracks().forEach((t) => t.stop()); },
     async loadQuota() {
-      if (session.get().role !== "admin") return;
-      try {
-        this.quota = (await api("/api/accounts/summary")).quota;
-      } catch (error) {
-        toast(error.message);
-      }
+      if (session.get()?.role !== "admin") return;
+      try { this.quota = (await api("/api/accounts/summary")).quota; } catch (e) { toast(e.message); }
     },
-
-    get active() {
-      return this.loaded[this.activeId];
-    },
-
-    get messages() {
-      return this.active ? this.active.messages : [];
-    },
-
-    get waiting() {
-      return this.loading && this.messages.at(-1)?.role === "user";
-    },
-
+    get active() { return this.loaded[this.activeId]; },
+    get messages() { return this.active ? this.active.messages : []; },
+    get waiting() { return this.loading && this.messages.at(-1)?.role === "user"; },
     get canSend() {
       if (this.loading) return false;
-      if (this.mode === "chat") return this.input || this.images.length;
-      if (this.type === "transcription") return Boolean(this.audio);
-      return this.input;
+      return this.mode === "chat" ? Boolean(this.input || this.images.length) : this.type === "transcription" ? Boolean(this.audio) : Boolean(this.input);
     },
-
-    get placeholder() {
-      return { chat: this.webSearch ? "搜索网络并提问" : "输入问题", image: this.images.length ? "描述如何修改参考图" : "描述想要生成的画面", speech: "输入要合成的文本" }[this.type];
-    },
-
-    get settingsLabel() {
-      return `${this.settings.ratio} · ${this.settings.count} 张`;
-    },
-
-    setMode(mode) {
-      this.mode = mode;
-      this.setType(creationModes.find((item) => item.value === mode).types[0]);
-    },
-
-    setType(type) {
-      this.type = type;
-      this.model = type === "image" ? this.imageModels[0] : "auto";
-      this.webSearch = false;
-      this.error = "";
-      if (this.mode === "voice") this.images = [];
-    },
-
+    get placeholder() { return { chat: this.webSearch ? "搜索网络并提问" : "输入问题", image: this.images.length ? "描述如何修改参考图" : "描述想要生成的画面", speech: "输入要合成的文本" }[this.type]; },
+    get settingsLabel() { return `${this.settings.ratio} · ${this.settings.count} 张`; },
+    setMode(m) { this.mode = m; this.setType(creationModes.find((x) => x.value === m).types[0]); },
+    setType(t) { this.type = t; this.model = t === "image" ? this.imageModels[0] || "gpt-image-2.6" : "auto"; this.webSearch = false; this.error = ""; if (this.mode === "voice") this.images = []; },
     async select(id) {
-      try {
-        this.loaded[id] = await api(`/api/conversations/${id}`);
-        this.activeId = id;
-        this.error = "";
-        this.sideOpen = false;
-        this.poll(id);
-      } catch (error) {
-        this.error = error.message;
-      }
+      try { this.loaded[id] = await api(`/api/conversations/${id}`); this.activeId = id; this.error = ""; this.sideOpen = false; this.poll(id); }
+      catch (e) { this.error = e.message; }
     },
-
-    newRecord() {
-      this.activeId = null;
-      this.error = "";
-      this.sideOpen = false;
-    },
-
+    newRecord() { this.activeId = null; this.error = ""; this.sideOpen = false; },
     async remove(item) {
       if (!await confirmDialog({ title: "删除记录", text: `确定删除「${item.title}」吗？`, ok: "删除" })) return;
-      try {
-        await api(`/api/conversations/${item.id}`, { method: "DELETE" });
-        this.list = this.list.filter((entry) => entry.id !== item.id);
-        if (this.activeId === item.id) this.activeId = null;
-      } catch (error) {
-        toast(error.message);
-      }
+      try { await api(`/api/conversations/${item.id}`, { method: "DELETE" }); this.list = this.list.filter((x) => x.id !== item.id); if (this.activeId === item.id) this.activeId = null; }
+      catch (e) { toast(e.message); }
     },
-
     async clearAll() {
       if (!await confirmDialog({ title: "清空记录", text: "删除全部创作记录，此操作无法撤销。", ok: "全部删除" })) return;
-      try {
-        await api("/api/conversations", { method: "DELETE" });
-        this.list = [];
-        this.activeId = null;
-        this.sideOpen = false;
-      } catch (error) {
-        toast(error.message);
-      }
+      try { await api("/api/conversations", { method: "DELETE" }); this.list = []; this.activeId = null; this.sideOpen = false; }
+      catch (e) { toast(e.message); }
     },
-
-    /** 更新本地记录并同步保存。 */
-    async save(id, changes) {
-      Object.assign(this.loaded[id], changes);
-      await api(`/api/conversations/${id}`, { method: "PATCH", body: changes });
-    },
-
-    /** 有当前记录就一直追加一轮，只有用户点「新建」后（无当前记录）的第一次提交才创建记录；turn 只含本轮用户消息，不带上下文。 */
+    async save(id, changes) { Object.assign(this.loaded[id], changes); await api(`/api/conversations/${id}`, { method: "PATCH", body: changes }); },
     async begin(type, model, title, content, extra) {
       const turn = [{ role: "user", content }];
       if (this.active) {
@@ -733,386 +474,237 @@ Alpine.data("chat", () => {
         await this.save(this.activeId, { messages });
         return { id: this.activeId, messages, turn };
       }
-      const created = await api("/api/conversations", { method: "POST", body: { title: title.slice(0, 30), type, model, messages: turn, extra } });
-      this.loaded[created.id] = created;
-      this.list.unshift({ id: created.id, title: created.title, type });
-      this.activeId = created.id;
-      return { id: created.id, messages: turn, turn };
+      const c = await api("/api/conversations", { method: "POST", body: { title: title.slice(0, 30), type, model, messages: turn, extra } });
+      this.loaded[c.id] = c;
+      this.list.unshift({ id: c.id, title: c.title, type });
+      this.activeId = c.id;
+      return { id: c.id, messages: turn, turn };
     },
-
     async addImages(files) {
       this.error = "";
       try {
-        const images = await Promise.all([...files].map(async (file) => {
-          if (!file.type.startsWith("image/")) throw new Error(`${file.name} 不是图片文件`);
-          if (file.size > 10 * 1024 * 1024) throw new Error(`${file.name} 超过 10MB`);
-          return { id: uid(), name: file.name, url: await readDataUrl(file), file };
-        }));
-        this.images.push(...images);
-      } catch (error) {
-        this.error = error.message;
-      }
+        this.images.push(...await Promise.all([...files].map(async (f) => {
+          if (!f.type.startsWith("image/")) throw new Error(`${f.name} 不是图片文件`);
+          if (f.size > 10 * 1024 * 1024) throw new Error(`${f.name} 超过 10MB`);
+          return { id: uid(), name: f.name, url: await readDataUrl(f), file: f };
+        })));
+      } catch (e) { this.error = e.message; }
     },
-
-    paste(event) {
-      if (this.mode === "voice" || !event.clipboardData.files.length) return;
-      event.preventDefault();
-      this.addImages(event.clipboardData.files);
-    },
-
+    paste(e) { if (this.mode !== "voice" && e.clipboardData.files.length) { e.preventDefault(); this.addImages(e.clipboardData.files); } },
     send() {
       if (!this.canSend) return;
-      if (this.mode === "image") return this.runImageTurn(this.input, this.model, this.settings, this.images);
-      if (this.type === "speech") return this.sendSpeech();
-      if (this.type === "transcription") return this.sendTranscription();
-      return this.sendChat();
+      return this.mode === "image" ? this.runImageTurn(this.input, this.model, this.settings, this.images) : this.type === "speech" ? this.sendSpeech() : this.type === "transcription" ? this.sendTranscription() : this.sendChat();
     },
-
     async sendChat() {
       const extra = { web_search: this.webSearch, reasoning_effort: this.effort };
       const body = { model: this.model, stream: true, ...(this.effort && { reasoning: { effort: this.effort } }), ...(this.webSearch && { tools: [{ type: "web_search" }] }) };
-      this.loading = true;
-      this.error = "";
-      let id, base, turn, output = "";
+      this.loading = true; this.error = "";
+      let id, base, turn, out = "";
       try {
         ({ id, messages: base, turn } = await this.begin("chat", this.model, this.input || "图片提问", userContent(this.input, this.images), extra));
-        this.input = "";
-        this.images = [];
-        await api.stream("/v1/responses", { ...body, input: turn }, (event) => {
-          if (event.type !== "response.output_text.delta") return;
-          output += event.delta;
-          this.loaded[id].messages = [...base, { role: "assistant", content: output }];
+        this.input = ""; this.images = [];
+        await api.stream("/v1/responses", { ...body, input: turn }, (ev) => {
+          if (ev.type === "response.output_text.delta") { out += ev.delta; this.loaded[id].messages = [...base, { role: "assistant", content: out }]; }
         });
-        await this.save(id, { messages: [...base, { role: "assistant", content: output }] });
-      } catch (error) {
-        this.error = error.message;
-        if (id && !output) await this.save(id, { messages: [...base, { role: "assistant", content: error.message }] });
-      } finally {
-        this.loading = false;
-      }
+        await this.save(id, { messages: [...base, { role: "assistant", content: out }] });
+      } catch (e) { this.error = e.message; if (id && !out) await this.save(id, { messages: [...base, { role: "assistant", content: e.message }] }); }
+      finally { this.loading = false; }
     },
-
     async sendSpeech() {
       const { input, voice, format } = this;
-      this.loading = true;
-      this.error = "";
+      this.loading = true; this.error = "";
       let id, base;
       try {
         ({ id, messages: base } = await this.begin("speech", voice, input, input, { voice, format }));
         this.input = "";
         const blob = await api.blob("/v1/audio/speech", { method: "POST", body: { input, voice, response_format: format } });
         await this.save(id, { messages: [...base, { role: "assistant", content: [{ type: "audio", url: await readDataUrl(blob), format }] }] });
-      } catch (error) {
-        this.error = error.message;
-        if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `合成失败：${error.message}` }] });
-      } finally {
-        this.loading = false;
-      }
+      } catch (e) { this.error = e.message; if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `合成失败：${e.message}` }] }); }
+      finally { this.loading = false; }
     },
-
     async sendTranscription() {
-      const file = this.audio;
-      const form = new FormData();
-      form.append("file", file);
-      form.append("model", "gpt-transcribe");
-      this.loading = true;
-      this.error = "";
+      const f = this.audio, form = new FormData();
+      form.append("file", f); form.append("model", "gpt-transcribe");
+      this.loading = true; this.error = "";
       let id, base;
       try {
-        ({ id, messages: base } = await this.begin("transcription", "gpt-transcribe", file.name, [{ type: "audio_file", name: file.name, size: file.size }], {}));
+        ({ id, messages: base } = await this.begin("transcription", "gpt-transcribe", f.name, [{ type: "audio_file", name: f.name, size: f.size }], {}));
         this.audio = null;
         const { text } = await api("/v1/audio/transcriptions", { method: "POST", body: form });
         await this.save(id, { messages: [...base, { role: "assistant", content: text }] });
-      } catch (error) {
-        this.error = error.message;
-        if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `转写失败：${error.message}` }] });
-      } finally {
-        this.loading = false;
-      }
+      } catch (e) { this.error = e.message; if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `转写失败：${e.message}` }] }); }
+      finally { this.loading = false; }
     },
-
-    pickAudio(event) {
-      this.audio = event.target.files[0];
-      this.error = "";
-      event.target.value = "";
-    },
-
+    pickAudio(e) { this.audio = e.target.files[0]; this.error = ""; e.target.value = ""; },
     async startRecording() {
       this.error = "";
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const chunks = [];
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true }), chunks = [];
         recorder = new MediaRecorder(stream);
-        recorder.ondataavailable = (event) => chunks.push(event.data);
+        recorder.ondataavailable = (e) => chunks.push(e.data);
         recorder.onstop = () => {
-          stream.getTracks().forEach((track) => track.stop());
+          stream.getTracks().forEach((t) => t.stop());
           const blob = new Blob(chunks, { type: recorder.mimeType });
           this.audio = new File([blob], `录音-${dayjs().format("MMDD-HHmmss")}.webm`, { type: blob.type });
           this.recording = false;
         };
-        recorder.start();
-        this.recording = true;
-      } catch (error) {
-        this.error = error.message;
-      }
+        recorder.start(); this.recording = true;
+      } catch (e) { this.error = e.message; }
     },
-
-    stopRecording() {
-      recorder.stop();
-    },
-
+    stopRecording() { recorder?.stop(); },
     async submitImage(prompt, model, settings, refs, historyId, turnId) {
       if (!refs.length) return api("/api/tasks/image-generation", { method: "POST", body: { prompt, history_id: historyId, turn_id: turnId, model, size: sizeOf(settings), n: 1 } });
       const form = new FormData();
-      refs.forEach((image) => form.append("image", image.file));
-      form.append("prompt", prompt);
-      if (historyId) form.append("history_id", historyId);
-      if (turnId) form.append("turn_id", turnId);
-      form.append("model", model);
-      form.append("size", sizeOf(settings));
-      form.append("n", 1);
+      refs.forEach((i) => form.append("image", i.file));
+      Object.entries({ prompt, model, size: sizeOf(settings), n: 1, ...(historyId && { history_id: historyId }), ...(turnId && { turn_id: turnId }) }).forEach(([k, v]) => form.append(k, v));
       return api("/api/tasks/image-edit", { method: "POST", body: form });
     },
-
     async runImageTurn(prompt, model, settings, refs) {
-      const normalized = { ...settings, count: clampCount(settings.count) };
-      const turn = { prompt, model, settings: normalized, references: refs.map(({ id, name, url }) => ({ id, name, url })) };
+      const norm = { ...settings, count: clampCount(settings.count) };
+      const turn = { prompt, model, settings: norm, references: refs.map(({ id, name, url }) => ({ id, name, url })) };
       const extra = { image_settings: turn.settings };
-      this.loading = true;
-      this.error = "";
+      this.loading = true; this.error = "";
       let id, base, parts = [];
       const assistant = (content) => ({ role: "assistant", content, image_turn: turn });
       try {
         ({ id, messages: base } = await this.begin("image", model, prompt, userContent(prompt, refs), extra));
-        this.input = "";
-        this.images = [];
-        const first = await this.submitImage(prompt, model, normalized, refs);
-        const tasks = [first, ...await Promise.all(Array.from({ length: normalized.count - 1 }, () => this.submitImage(prompt, model, normalized, refs, first.history_id || first.id, first.turn_id || first.id)))];
-        const ids = tasks.map((task) => String(task.id));
-        parts = tasks.map((task, index) => imagePart(task, index + 1, tasks.length, normalized.ratio));
-        await this.save(id, { messages: [...base, assistant(parts)], extra: { ...extra, image_task_ids: ids } });
+        this.input = ""; this.images = [];
+        const first = await this.submitImage(prompt, model, norm, refs);
+        const tasks = [first, ...await Promise.all(Array.from({ length: norm.count - 1 }, () => this.submitImage(prompt, model, norm, refs, first.history_id || first.id, first.turn_id || first.id)))];
+        parts = tasks.map((t, i) => imagePart(t, i + 1, tasks.length, norm.ratio));
+        await this.save(id, { messages: [...base, assistant(parts)], extra: { ...extra, image_task_ids: tasks.map((t) => String(t.id)) } });
         await this.poll(id);
-      } catch (error) {
-        this.error = error.message;
-        if (id) await this.save(id, { messages: [...base, assistant(parts.length ? parts.map((part) => running(part) ? { ...part, status: "error", error: error.message } : part) : `生成失败：${error.message}`)] });
-      } finally {
-        this.loading = false;
-      }
+      } catch (e) {
+        this.error = e.message;
+        if (id) await this.save(id, { messages: [...base, assistant(parts.length ? parts.map((p) => running(p) ? { ...p, status: "error", error: e.message } : p) : `生成失败：${e.message}`)] });
+      } finally { this.loading = false; }
     },
-
-    /** 轮询会话里未结束的生图任务直到全部结束；离开页面时停止，回到会话后由 select 接着轮询。 */
     async poll(id) {
       if (this.polling.has(id)) return;
       this.polling.add(id);
       try {
         while (!this.gone) {
-          const ids = this.loaded[id].messages.flatMap((message) => this.parts(message, "image_task")).filter(running).map((part) => part.task_id);
+          const ids = this.loaded[id].messages.flatMap((m) => this.parts(m, "image_task")).filter(running).map((p) => p.task_id);
           if (!ids.length) break;
           await sleep(2000);
           if (this.gone) break;
-          const found = new Map((await api(`/api/tasks?ids=${ids}`)).items.map((task) => [String(task.id), task]));
-          const messages = this.loaded[id].messages.map((message) => this.parts(message, "image_task").some((part) => found.has(part.task_id)) ? { ...message, content: message.content.map((part) => found.has(part.task_id) ? imagePart(found.get(part.task_id), part.index, part.total, part.ratio) : part) } : message);
+          const found = new Map((await api(`/api/tasks?ids=${ids}`)).items.map((t) => [String(t.id), t]));
+          const messages = this.loaded[id].messages.map((m) => this.parts(m, "image_task").some((p) => found.has(p.task_id)) ? { ...m, content: m.content.map((p) => found.has(p.task_id) ? imagePart(found.get(p.task_id), p.index, p.total, p.ratio) : p) } : m);
           await this.save(id, { messages });
         }
-        this.loadQuota();
-      } catch (error) {
-        this.error = error.message;
-      } finally {
-        this.polling.delete(id);
-      }
+        if (!this.gone) this.loadQuota();
+      } catch (e) { if (!this.gone) this.error = e.message; }
+      finally { this.polling.delete(id); }
     },
-
-    async retryTask(messageIndex, failed, turn) {
+    async retryTask(msgIdx, failed, turn) {
       if (retrying.has(failed.task_id)) return;
       retrying.add(failed.task_id);
       const id = this.activeId;
-      this.loading = true;
-      this.error = "";
-      const replace = (taskId, part) => this.save(id, { messages: this.loaded[id].messages.map((message, index) => index === messageIndex ? { ...message, content: message.content.map((item) => item.task_id === taskId ? part : item) } : message) });
+      this.loading = true; this.error = "";
+      const replace = (tid, p) => this.save(id, { messages: this.loaded[id].messages.map((m, i) => i === msgIdx ? { ...m, content: m.content.map((x) => x.task_id === tid ? p : x) } : m) });
       try {
-        const previous = (await api(`/api/tasks?ids=${failed.task_id}`)).items[0];
-        const refs = await Promise.all(turn.references.map((ref) => fromUrl(ref.url, ref.name)));
-        let part = imagePart(await this.submitImage(turn.prompt, turn.model, turn.settings, refs, previous.history_id || previous.id, previous.turn_id || previous.id), failed.index, failed.total, failed.ratio);
+        const prev = (await api(`/api/tasks?ids=${failed.task_id}`)).items[0];
+        const refs = await Promise.all(turn.references.map((r) => fromUrl(r.url, r.name)));
+        let part = imagePart(await this.submitImage(turn.prompt, turn.model, turn.settings, refs, prev?.history_id || prev?.id, prev?.turn_id || prev?.id), failed.index, failed.total, failed.ratio);
         await replace(failed.task_id, part);
-        while (running(part)) {
+        while (!this.gone && running(part)) {
           await sleep(2000);
-          const next = imagePart((await api(`/api/tasks?ids=${part.task_id}`)).items[0], failed.index, failed.total, failed.ratio);
+          if (this.gone) break;
+          const item = (await api(`/api/tasks?ids=${part.task_id}`)).items[0];
+          if (!item) break;
+          const next = imagePart(item, failed.index, failed.total, failed.ratio);
           await replace(part.task_id, next);
           part = next;
         }
-        this.loadQuota();
-      } catch (error) {
-        this.error = error.message;
-      } finally {
-        retrying.delete(failed.task_id);
-        this.loading = retrying.size > 0;
-      }
+        if (!this.gone) this.loadQuota();
+      } catch (e) { if (!this.gone) this.error = e.message; }
+      finally { retrying.delete(failed.task_id); this.loading = retrying.size > 0; }
     },
-
-    /** 把图片记录的提示词、参考图和设置放回输入框。 */
     async reuseTurn(turn) {
-      try {
-        this.setMode("image");
-        this.images = await Promise.all(turn.references.map((ref) => fromUrl(ref.url, ref.name)));
-        this.input = turn.prompt;
-        this.model = turn.model;
-        this.settings = { ...turn.settings, count: clampCount(turn.settings.count) };
-      } catch (error) {
-        this.error = error.message;
-      }
+      try { this.setMode("image"); this.images = await Promise.all(turn.references.map((r) => fromUrl(r.url, r.name))); this.input = turn.prompt; this.model = turn.model; this.settings = { ...turn.settings, count: clampCount(turn.settings.count) }; }
+      catch (e) { this.error = e.message; }
     },
-
     async addToEdit(url, name, turn) {
       try {
         if (this.mode === "voice" || turn) this.setMode("image");
         this.images.push(await fromUrl(url, name));
-        if (turn) {
-          this.model = turn.model;
-          this.settings = { ...turn.settings, count: clampCount(turn.settings.count) };
-        }
-      } catch (error) {
-        this.error = error.message;
-      }
+        if (turn) { this.model = turn.model; this.settings = { ...turn.settings, count: clampCount(turn.settings.count) }; }
+      } catch (e) { this.error = e.message; }
     },
-
-    setCount(count) {
-      this.settings.count = clampCount(count);
-    },
-
-    inputCount(event) {
-      const raw = event.target.value.trim();
+    setCount(c) { this.settings.count = clampCount(c); },
+    inputCount(e) {
+      const raw = e.target.value.trim();
       if (!raw) return;
-      const parsed = Math.trunc(Number(raw));
-      if (!Number.isFinite(parsed)) return;
-      if (parsed > maxImageCount) {
-        this.settings.count = maxImageCount;
-        event.target.value = String(maxImageCount);
-      } else if (parsed >= 1) {
-        this.settings.count = parsed;
-      }
+      const n = Math.trunc(Number(raw));
+      if (!Number.isFinite(n)) return;
+      if (n > maxImageCount) { this.settings.count = maxImageCount; e.target.value = String(maxImageCount); }
+      else if (n >= 1) this.settings.count = n;
     },
-
-    commitCount(event) {
-      const next = clampCount(event.target.value);
-      this.settings.count = next;
-      event.target.value = String(next);
-    },
-
-    setRatio(ratio) {
-      this.settings.ratio = ratio;
-    },
-
-    text: (message) => typeof message.content === "string" ? message.content : message.content.filter((part) => part.type === "text").map((part) => part.text).join(""),
-    parts: (message, type) => Array.isArray(message.content) ? message.content.filter((part) => part.type === type) : [],
-
-    openImage(message, part) {
-      const done = this.parts(message, "image_task").filter((item) => item.url);
-      lightbox(done.map((item) => ({ src: item.url })), done.indexOf(part));
-    },
-
-    turnMeta(turn) {
-      const { ratio, count } = turn.settings;
-      return `${turn.model} · ${ratio} · ${count} 张`;
-    },
-
-    taskMeta(part) {
-      if (part.status === "success") return `${(part.duration_ms / 1000).toFixed(1)}s`;
-      if (part.status === "running") return `${part.elapsed_seconds.toFixed(1)}s`;
-      return part.status === "error" ? "生成失败" : "等待中";
-    },
-
+    commitCount(e) { const n = clampCount(e.target.value); this.settings.count = n; e.target.value = String(n); },
+    setRatio(r) { this.settings.ratio = r; },
+    text: (m) => typeof m.content === "string" ? m.content : m.content.filter((p) => p.type === "text").map((p) => p.text).join(""),
+    parts: (m, t) => Array.isArray(m.content) ? m.content.filter((p) => p.type === t) : [],
+    openImage(m, p) { const done = this.parts(m, "image_task").filter((x) => x.url); lightbox(done.map((x) => ({ src: x.url })), done.indexOf(p)); },
+    turnMeta: (t) => `${t.model} · ${t.settings.ratio} · ${t.settings.count} 张`,
+    taskMeta: (p) => p.status === "success" ? `${(p.duration_ms / 1000).toFixed(1)}s` : p.status === "running" ? `${p.elapsed_seconds.toFixed(1)}s` : p.status === "error" ? "生成失败" : "等待中",
     lightbox,
-
-    /** 停留在底部时跟随新内容滚动，切换记录后直接定位到底部。 */
     follow(el) {
       const changed = this.activeId !== followed;
       followed = this.activeId;
-      if (!this.messages.length) return;
-      if (changed || el.scrollHeight - el.scrollTop - el.clientHeight < 120) this.$nextTick(() => el.scrollTop = el.scrollHeight);
+      if (this.messages.length && (changed || el.scrollHeight - el.scrollTop - el.clientHeight < 120)) this.$nextTick(() => (el.scrollTop = el.scrollHeight));
     },
   };
 });
 
 /* ---------- 页面：accounts ---------- */
-/** 远程来源：key 为列表字段，items 为远程账号路径与字段，body 为导入时的请求字段。 */
 const SOURCES = {
-  cpa: { key: "pools", path: "/api/cpa/pools", items: "files", body: "names" },
-  sub2api: { key: "servers", path: "/api/sub2api/servers", items: "accounts", body: "account_ids" },
+  cpa: { key: "pools", path: "/api/cpa/pools", body: "names" },
+  sub2api: { key: "servers", path: "/api/sub2api/servers", body: "account_ids" },
 };
-
 const JOB_STATUS = { pending: ["排队中", "badge-info"], running: ["导入中", "badge-info"], completed: ["已完成", "badge-success"], failed: ["失败", "badge-error"] };
-
-const importText = (data) => `新增 ${data.added} 个，跳过 ${data.skipped} 个${data.errors.length ? `，失败 ${data.errors.length} 个：${data.errors[0].error}` : ""}`;
-
-const accountOf = (raw) => raw.access_token || raw.accessToken ? { ...raw, access_token: raw.access_token || raw.accessToken, accessToken: undefined } : null;
+const IMPORT_OPTIONS = [
+  { method: "oauth", icon: "log-in", title: "登录已有账号", text: "在浏览器登录 ChatGPT 账号，导入后自动续期" },
+  { method: "token", icon: "key-round", title: "Access Token", text: "粘贴或从 TXT 文件读取，每行一个" },
+  { method: "session", icon: "file-json", title: "Session JSON", text: "从 chatgpt.com 复制完整的登录信息" },
+  { method: "codex", icon: "file-json", title: "Codex 认证 JSON", text: "导入后标记为 Codex 账号" },
+  { method: "files", icon: "files", title: "账号 JSON 文件", text: "支持单个账号、账号数组和 CPA 文件，可多选" },
+  { method: "cpa", icon: "cloud", title: "从 CPA 导入", text: "从已连接的 CPA 服务选择账号" },
+  { method: "sub2api", icon: "server-cog", title: "从 Sub2API 导入", text: "从已连接的 Sub2API 服务选择账号" },
+];
+const accountOf = (r) => r && (r.access_token || r.accessToken) ? { ...r, access_token: r.access_token || r.accessToken, accessToken: undefined } : null;
 
 Alpine.data("accounts", () => {
   const timers = {};
-
+  let gone = false, accSeq = 0;
   return {
-    tab: "accounts",
-    statuses: { 正常: "badge-success", 限流: "badge-warning", 异常: "badge-error", 禁用: "badge-neutral" },
-    jobStatus: JOB_STATUS,
-
-    summary: null,
-    items: [],
-    types: [],
-    total: 0,
-    page: 1,
-    size: 10,
-    query: "",
-    type: "",
-    status: "",
-    loading: true,
-    selected: [],
-    busy: null,
-    models: { open: false, loading: false, items: [] },
-    detail: null,
-    detailTab: "info",
+    tab: "accounts", statuses: { 正常: "badge-success", 限流: "badge-warning", 异常: "badge-error", 禁用: "badge-neutral" }, jobStatus: JOB_STATUS, importOptions: IMPORT_OPTIONS,
+    summary: null, items: [], types: [], total: 0, page: 1, size: 10, query: "", type: "", status: "", loading: true, selected: [], busy: null,
+    models: { open: false, loading: false, items: [] }, detail: null, detailTab: "info",
     edit: { open: false, account: null, status: "", proxy: "", saving: false, testing: false },
     imp: { open: false, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false },
-
-    pools: null,
-    servers: null,
-    syncing: "",
-    poolForm: { open: false },
-    serverForm: { open: false },
-    browser: { open: false, kind: "cpa", source: null, rows: [], selected: [], query: "", page: 1, size: 50, starting: false },
+    pools: null, servers: null, syncing: "",
+    sourceForm: { open: false, kind: "cpa", id: "", name: "", base_url: "", secret: "", auth: "password", email: "", password: "", api_key: "", group_id: "", show: false, groups: null, loadingGroups: false, saving: false },
+    browser: { open: false, kind: "cpa", source: null, rows: [], total: 0, selected: [], query: "", page: 1, size: 50, starting: false },
 
     init() {
       this.loadAccounts();
-      this.$watch("tab", (tab) => {
-        Object.values(timers).forEach(clearTimeout);
-        tab === "accounts" ? this.loadAccounts() : this.loadSources(tab);
-      });
-      this.$watch("query", () => this.reload());
-      this.$watch("type", () => this.reload());
-      this.$watch("status", () => this.reload());
+      this.$watch("tab", (t) => { Object.values(timers).forEach(clearTimeout); t === "accounts" ? this.loadAccounts() : this.loadSources(t); });
+      ["query", "type", "status"].forEach((k) => this.$watch(k, () => { this.page = 1; this.loadAccounts(); }));
     },
+    destroy() { gone = true; Object.values(timers).forEach(clearTimeout); },
 
-    destroy() {
-      Object.values(timers).forEach(clearTimeout);
-    },
-
-    /* ---------- 账号 ---------- */
     async loadAccounts() {
+      const id = ++accSeq;
       this.loading = true;
       const params = new URLSearchParams({ page: this.page, page_size: this.size, query: this.query, type: this.type, status: this.status });
       try {
         const [summary, data] = await Promise.all([api("/api/accounts/summary"), api(`/api/accounts?${params}`)]);
+        if (gone || id !== accSeq) return;
+        if (data.total > 0 && !data.items.length && this.page > 1) { this.page = clampPage(this.page, this.size, data.total); return this.loadAccounts(); }
         Object.assign(this, { summary, items: data.items, types: data.types, total: data.total, selected: [] });
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        this.loading = false;
-      }
+      } catch (e) { if (!gone && id === accSeq) toast(e.message); }
+      finally { if (id === accSeq) this.loading = false; }
     },
-
-    reload() {
-      this.page = 1;
-      this.loadAccounts();
-    },
-
     get metrics() {
       const { total, active, limited, abnormal, disabled, quota, inflight } = this.summary;
       return [
@@ -1122,526 +714,290 @@ Alpine.data("accounts", () => {
         { label: "进行中", icon: "activity", value: inflight, meta: "正在生成的图片" },
       ];
     },
-
-    get abnormal() {
-      return this.items.filter((item) => item.status === "异常");
+    get detailInfoRows() {
+      const d = this.detail;
+      if (!d) return [];
+      return [
+        { label: "用户 ID", copy: d.user_id, text: "—" },
+        { label: "账号 ID", copy: d.account_id, text: "—" },
+        { label: "类型", badges: [{ text: d.type, cls: "badge-info" }] },
+        { label: "线路", badges: [...(d.is_codex ? [{ text: "Codex" }] : []), { text: "Web" }] },
+        { label: "状态", badges: [{ text: d.status, cls: this.statuses[d.status] }] },
+        { label: "账号代理", text: d.proxy || "使用全局代理" },
+        { label: "额度", text: `剩余 ${Math.max(0, d.remaining)} / 总计 ${Math.max(0, d.quota)}`, cls: "num" },
+        { label: "调用", text: `成功 ${d.success} · 失败 ${d.fail} · 进行中 ${d.image_inflight}`, cls: "num" },
+        { label: "恢复时间", text: fmtTime(d.reset_after), cls: "num" },
+        { label: "最后使用", text: fmtTime(d.last_used_at), cls: "num" },
+        { label: "最后刷新", text: fmtTime(d.last_refresh_at), cls: "num" },
+        { label: "创建时间", text: fmtTime(d.created_at), cls: "num" },
+        { label: "最后错误", text: d.last_error || "—", cls: d.last_error ? "text-danger" : "" },
+      ];
     },
-
-    get allSelected() {
-      return this.items.length > 0 && this.selected.length === this.items.length;
+    get abnormal() { return this.items.filter((x) => x.status === "异常"); },
+    get allSelected() { return this.items.length > 0 && this.selected.length === this.items.length; },
+    resetText(v) {
+      if (!v) return "—";
+      const s = dayjs(v).diff(dayjs(), "second");
+      return s <= 0 ? "已恢复" : `${Math.floor(s / 3600)}h:${String(Math.floor(s % 3600 / 60)).padStart(2, "0")}m`;
     },
-
-    resetText(value) {
-      if (!value) return "—";
-      const seconds = dayjs(value).diff(dayjs(), "second");
-      if (seconds <= 0) return "已恢复";
-      const pad = (number) => String(number).padStart(2, "0");
-      return `${Math.floor(seconds / 3600)}h:${pad(Math.floor(seconds % 3600 / 60))}m`;
-    },
-
-    mask: (value) => `${value.slice(0, 28)}…${value.slice(-14)}`,
+    mask: (v) => !v ? "—" : v.length <= 42 ? `${v.slice(0, 6)}…${v.slice(-4)}` : `${v.slice(0, 28)}…${v.slice(-14)}`,
 
     async remove(tokens, title) {
       if (!await confirmDialog({ title, text: "删除后无法恢复。", ok: "删除" })) return;
       this.busy = "delete";
-      try {
-        await api("/api/accounts", { method: "DELETE", body: { tokens } });
-        await this.loadAccounts();
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        this.busy = null;
-      }
+      try { await api("/api/accounts", { method: "DELETE", body: { tokens } }); await this.loadAccounts(); }
+      catch (e) { toast(e.message); } finally { this.busy = null; }
     },
-
     async queryAll() {
       this.busy = "quota";
       try {
-        const data = await api("/api/accounts/quota", { method: "POST" });
-        if (data.errors.length) toast(`${data.queried} 个账号已更新，${data.errors.length} 个失败：${data.errors[0].error}`);
+        const d = await api("/api/accounts/quota", { method: "POST" });
+        if (d.errors.length) toast(`${d.queried} 个账号已更新，${d.errors.length} 个失败：${d.errors[0].error}`);
         await this.loadAccounts();
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        this.busy = null;
-      }
+      } catch (e) { toast(e.message); } finally { this.busy = null; }
     },
-
-    async refreshQuota(account) {
-      this.busy = account.access_token;
-      try {
-        await api("/api/accounts/quota/refresh", { method: "POST", body: { access_token: account.access_token } });
-        await this.loadAccounts();
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        this.busy = null;
-      }
+    async refreshQuota(acc) {
+      this.busy = acc.access_token;
+      try { await api("/api/accounts/quota/refresh", { method: "POST", body: { access_token: acc.access_token } }); await this.loadAccounts(); }
+      catch (e) { toast(e.message); } finally { this.busy = null; }
     },
-
     async loadModels(refresh) {
-      this.models.open = true;
-      this.models.loading = true;
-      try {
-        this.models.items = (await api(`/v1/models${refresh ? "?refresh=true" : ""}`)).data;
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        this.models.loading = false;
-      }
+      this.models.open = true; this.models.loading = true;
+      try { this.models.items = (await api(`/v1/models${refresh ? "?refresh=true" : ""}`)).data; }
+      catch (e) { toast(e.message); } finally { this.models.loading = false; }
     },
-
-    openEdit(account) {
-      this.edit = { open: true, account, status: account.status, proxy: account.proxy, saving: false, testing: false };
-    },
-
+    openEdit(account) { this.edit = { open: true, account, status: account.status, proxy: account.proxy, saving: false, testing: false }; },
     async testProxy() {
       this.edit.testing = true;
       try {
-        const { result } = await api("/api/proxy/test", { method: "POST", body: { url: this.edit.proxy } });
-        result.ok ? toast(`代理可用，耗时 ${result.latency_ms} ms，状态码 ${result.status}`, "info") : toast(`代理不可用：${result.error}`);
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        this.edit.testing = false;
-      }
+        const { result: r } = await api("/api/proxy/test", { method: "POST", body: { url: this.edit.proxy } });
+        r.ok ? toast(`代理可用，耗时 ${r.latency_ms} ms，状态码 ${r.status}`, "info") : toast(`代理不可用：${r.error}`);
+      } catch (e) { toast(e.message); } finally { this.edit.testing = false; }
     },
-
     async saveEdit() {
       this.edit.saving = true;
       try {
         await api("/api/accounts/update", { method: "POST", body: { access_token: this.edit.account.access_token, status: this.edit.status, proxy: this.edit.proxy } });
         this.edit.open = false;
         await this.loadAccounts();
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        this.edit.saving = false;
-      }
+      } catch (e) { toast(e.message); } finally { this.edit.saving = false; }
     },
 
-    /* ---------- 导入 ---------- */
-    get importTitle() {
-      return { menu: "导入账号", oauth: "登录已有账号", token: "导入 Access Token", session: "导入 Session JSON", codex: "导入 Codex 认证 JSON", files: "导入账号 JSON 文件" }[this.imp.method];
-    },
-
-    get tokenList() {
-      return this.imp.tokens.split(/\r?\n/).filter(Boolean);
-    },
-
-    openImport() {
-      this.imp = { open: true, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false };
-    },
-
-    gotoSource(tab) {
-      this.imp.open = false;
-      this.tab = tab;
-    },
-
+    get importTitle() { return { menu: "导入账号", oauth: "登录已有账号", token: "导入 Access Token", session: "导入 Session JSON", codex: "导入 Codex 认证 JSON", files: "导入账号 JSON 文件" }[this.imp.method]; },
+    get tokenList() { return this.imp.tokens.split(/\r?\n/).map((s) => s.trim()).filter(Boolean); },
+    openImport() { this.imp = { open: true, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false }; },
+    gotoSource(t) { this.imp.open = false; this.tab = t; },
     async submitImport(path, body) {
       this.imp.submitting = true;
       try {
-        const data = await api(path, { method: "POST", body });
+        const d = await api(path, { method: "POST", body });
         this.imp.open = false;
-        toast(importText(data), data.errors.length ? "error" : "info");
+        toast(`新增 ${d.added} 个，跳过 ${d.skipped} 个${d.errors.length ? `，失败 ${d.errors.length} 个：${d.errors[0].error}` : ""}`, d.errors.length ? "error" : "info");
         await this.loadAccounts();
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        this.imp.submitting = false;
-      }
+      } catch (e) { toast(e.message); } finally { this.imp.submitting = false; }
     },
-
     importTyped() {
       try {
-        const { method, session, codex } = this.imp;
+        const { method, session: sj, codex } = this.imp;
         if (method === "token") return this.submitImport("/api/accounts", this.tokenList.map((access_token) => ({ access_token })));
-        if (method === "session") return this.submitImport("/api/accounts", [{ access_token: JSON.parse(session).accessToken }]);
+        if (method === "session") return this.submitImport("/api/accounts", [{ access_token: JSON.parse(sj).accessToken }]);
         if (method === "codex") return this.submitImport("/api/accounts", [accountOf(JSON.parse(codex))]);
         return this.submitImport("/api/accounts/oauth/finish", { session_id: this.imp.oauth.session_id, callback: this.imp.callback });
-      } catch (error) {
-        toast(`内容格式不正确：${error.message}`);
-      }
+      } catch (e) { toast(`内容格式不正确：${e.message}`); }
     },
-
-    async readTxt(event) {
-      const file = event.target.files[0];
-      event.target.value = "";
-      this.imp.tokens = [...this.tokenList, ...(await file.text()).split(/\r?\n/).filter(Boolean)].join("\n");
+    async readTxt(e) {
+      const f = e.target.files[0]; e.target.value = "";
+      if (f) this.imp.tokens = [...this.tokenList, ...(await f.text()).split(/\r?\n/).filter(Boolean)].join("\n");
     },
-
-    async readJsonFiles(event) {
-      const files = [...event.target.files];
-      event.target.value = "";
+    async readJsonFiles(e) {
+      const files = [...e.target.files]; e.target.value = "";
       try {
-        const results = await Promise.all(files.map(async (file) => {
-          const value = JSON.parse(await file.text());
-          const list = Array.isArray(value) ? value : accountOf(value) ? [value] : value.accounts ?? value.items ?? [];
+        const res = await Promise.all(files.map(async (f) => {
+          const v = JSON.parse(await f.text());
+          const list = Array.isArray(v) ? v : accountOf(v) ? [v] : v?.accounts ?? v?.items ?? [];
           return list.map(accountOf).filter(Boolean);
         }));
-        const accounts = results.flat();
-        const failed = results.filter((list) => !list.length).length;
+        const accounts = res.flat(), failed = res.filter((l) => !l.length).length;
         if (!accounts.length) return toast("所选文件中没有可导入的账号");
         if (await confirmDialog({ title: "确认导入", text: `识别到 ${accounts.length} 个账号${failed ? `，${failed} 个文件未识别` : ""}。`, ok: "导入", danger: false })) await this.submitImport("/api/accounts", accounts);
-      } catch (error) {
-        toast(`读取文件失败：${error.message}`);
-      }
+      } catch (err) { toast(`读取文件失败：${err.message}`); }
     },
-
     async startOAuth() {
       this.imp.starting = true;
       try {
         this.imp.oauth = await api("/api/accounts/oauth/start", { method: "POST", body: { email_hint: this.imp.email } });
         this.imp.callback = "";
         open(this.imp.oauth.authorize_url, "_blank", "noopener,noreferrer");
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        this.imp.starting = false;
-      }
+      } catch (e) { toast(e.message); } finally { this.imp.starting = false; }
     },
 
-    /* ---------- 远程来源 ---------- */
-    get sources() {
-      return this[SOURCES[this.tab].key];
-    },
-
-    async loadSources(tab) {
-      const { key, path } = SOURCES[tab];
+    get sources() { return this[SOURCES[this.tab]?.key]; },
+    async loadSources(t) {
+      const { key, path } = SOURCES[t];
       try {
-        this[key] = (await api(path))[key];
-        this.watchJobs(tab);
-      } catch (error) {
-        toast(error.message);
-      }
+        const res = (await api(path))[key];
+        if (gone) return;
+        this[key] = res;
+        this.watchJobs(t);
+      } catch (e) { if (!gone) toast(e.message); }
     },
-
-    watchJobs(tab) {
-      clearTimeout(timers[tab]);
-      if (this[SOURCES[tab].key].some((item) => ["pending", "running"].includes(item.import_job?.status))) timers[tab] = setTimeout(() => this.loadSources(tab), 1500);
+    watchJobs(t) {
+      clearTimeout(timers[t]);
+      if (!gone && this.tab === t && this[SOURCES[t].key]?.some((x) => ["pending", "running"].includes(x.import_job?.status))) timers[t] = setTimeout(() => this.loadSources(t), 1500);
     },
-
-    progress: (job) => job.total ? Math.round(job.completed / job.total * 100) : 0,
-
-    openSourceForm(item) {
-      if (this.tab === "cpa") {
-        this.poolForm = { open: true, id: item?.id ?? "", name: item?.name ?? "", base_url: item?.base_url ?? "", secret: "", show: false, saving: false };
-        return;
-      }
-      this.serverForm = { open: true, id: item?.id ?? "", name: item?.name ?? "", base_url: item?.base_url ?? "", auth: item?.has_api_key ? "api_key" : "password", email: item?.email ?? "", password: "", api_key: "", group_id: item?.group_id ?? "", show: false, groups: null, loadingGroups: false, saving: false };
+    progress: (j) => j.total ? Math.round(j.completed / j.total * 100) : 0,
+    openSourceForm(it) {
+      this.sourceForm = { open: true, kind: this.tab, id: it?.id ?? "", name: it?.name ?? "", base_url: it?.base_url ?? "", secret: "", auth: it?.has_api_key ? "api_key" : "password", email: it?.email ?? "", password: "", api_key: "", group_id: it?.group_id ?? "", show: false, groups: null, loadingGroups: false, saving: false };
     },
-
-    async savePool() {
-      const form = this.poolForm;
-      form.saving = true;
+    get sourceFormValid() {
+      const f = this.sourceForm;
+      if (f.saving || !f.base_url) return false;
+      if (f.kind === "cpa") return Boolean(f.id || f.secret);
+      return f.auth === "password" ? Boolean(f.email && (f.id || f.password)) : Boolean(f.id || f.api_key);
+    },
+    async saveSource() {
+      const f = this.sourceForm, pw = f.auth === "password";
+      f.saving = true;
       try {
-        const body = { name: form.name, base_url: form.base_url, ...(form.secret && { secret_key: form.secret }) };
-        this.pools = (await api(form.id ? `/api/cpa/pools/${form.id}` : "/api/cpa/pools", { method: "POST", body })).pools;
-        form.open = false;
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        form.saving = false;
-      }
+        if (f.kind === "cpa") {
+          const body = { name: f.name, base_url: f.base_url, ...(f.secret && { secret_key: f.secret }) };
+          this.pools = (await api(f.id ? `/api/cpa/pools/${f.id}` : "/api/cpa/pools", { method: "POST", body })).pools;
+        } else {
+          const body = f.id
+            ? { name: f.name, base_url: f.base_url, group_id: f.group_id, ...(pw ? { email: f.email, api_key: "", ...(f.password && { password: f.password }) } : { email: "", password: "", ...(f.api_key && { api_key: f.api_key }) }) }
+            : { name: f.name, base_url: f.base_url, group_id: f.group_id, email: pw ? f.email : "", password: pw ? f.password : "", api_key: pw ? "" : f.api_key };
+          this.servers = (await api(f.id ? `/api/sub2api/servers/${f.id}` : "/api/sub2api/servers", { method: "POST", body })).servers;
+        }
+        f.open = false;
+      } catch (e) { toast(e.message); } finally { f.saving = false; }
     },
-
-    async saveServer() {
-      const form = this.serverForm;
-      const password = form.auth === "password";
-      form.saving = true;
-      try {
-        const body = form.id
-          ? { name: form.name, base_url: form.base_url, group_id: form.group_id, ...(password ? { email: form.email, api_key: "", ...(form.password && { password: form.password }) } : { email: "", password: "", ...(form.api_key && { api_key: form.api_key }) }) }
-          : { name: form.name, base_url: form.base_url, group_id: form.group_id, email: password ? form.email : "", password: password ? form.password : "", api_key: password ? "" : form.api_key };
-        this.servers = (await api(form.id ? `/api/sub2api/servers/${form.id}` : "/api/sub2api/servers", { method: "POST", body })).servers;
-        form.open = false;
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        form.saving = false;
-      }
-    },
-
     async loadGroups() {
-      const form = this.serverForm;
-      form.loadingGroups = true;
+      const f = this.sourceForm;
+      f.loadingGroups = true;
       try {
-        const { groups } = await api(`/api/sub2api/servers/${form.id}/groups`);
+        const { groups } = await api(`/api/sub2api/servers/${f.id}/groups`);
         if (!groups.length) toast("对方服务没有配置分组", "info");
-        form.groups = groups.length ? groups : null;
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        form.loadingGroups = false;
-      }
+        f.groups = groups.length ? groups : null;
+      } catch (e) { toast(e.message); } finally { f.loadingGroups = false; }
     },
-
-    groupLabel: (group) => `${group.name || `分组 ${group.id}`}${group.platform ? `（${group.platform}）` : ""}${group.account_count ? ` · ${group.active_account_count}/${group.account_count}` : ""}`,
-
-    async removeSource(item) {
-      if (!await confirmDialog({ title: "删除连接", text: `删除「${item.name || item.base_url}」后，已导入的账号不受影响。`, ok: "删除" })) return;
+    groupLabel: (g) => `${g.name || `分组 ${g.id}`}${g.platform ? `（${g.platform}）` : ""}${g.account_count ? ` · ${g.active_account_count}/${g.account_count}` : ""}`,
+    async removeSource(it) {
+      if (!await confirmDialog({ title: "删除连接", text: `删除「${it.name || it.base_url}」后，已导入的账号不受影响。`, ok: "删除" })) return;
       const { key, path } = SOURCES[this.tab];
-      try {
-        this[key] = (await api(`${path}/${item.id}`, { method: "DELETE" }))[key];
-      } catch (error) {
-        toast(error.message);
-      }
+      try { this[key] = (await api(`${path}/${it.id}`, { method: "DELETE" }))[key]; } catch (e) { toast(e.message); }
     },
-
-    async browse(item) {
-      this.syncing = item.id;
+    async browse(it) {
+      this.syncing = it.id;
       try {
-        this.browser = { open: false, kind: this.tab, source: item, rows: [], total: 0, selected: [], query: "", page: 1, size: 50, starting: false };
-        if (this.tab === "cpa") this.browser.rows = (await api(`/api/cpa/pools/${item.id}/files`)).files.map((file) => ({ key: file.name, title: file.email || file.name, meta: file.name }));
+        this.browser = { open: false, kind: this.tab, source: it, rows: [], total: 0, selected: [], query: "", page: 1, size: 50, starting: false };
+        if (this.tab === "cpa") this.browser.rows = (await api(`/api/cpa/pools/${it.id}/files`)).files.map((f) => ({ key: f.name, title: f.email || f.name, meta: f.name }));
         else await this.loadBrowser();
         this.browser.open = true;
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        this.syncing = "";
-      }
+      } catch (e) { toast(e.message); } finally { this.syncing = ""; }
     },
-
-    /** Sub2API 账号太多，按页向对方服务读取；CPA 文件少，一次读完后本地筛选。 */
     async loadBrowser() {
       const { source, page, size, query } = this.browser;
       const { accounts, total } = await api(`/api/sub2api/servers/${source.id}/accounts?page=${page}&size=${size}&search=${encodeURIComponent(query)}`);
-      const rows = accounts.map((account) => ({ key: String(account.id), title: account.email || account.name || account.id, meta: `ID ${account.id}${account.expires_at ? ` · ${dayjs(account.expires_at).format("YYYY-MM-DD HH:mm")} 过期` : ""}`, plan: account.plan_type, status: account.status }));
-      Object.assign(this.browser, { rows, total });
+      Object.assign(this.browser, { total, rows: accounts.map((a) => ({ key: String(a.id), title: a.email || a.name || a.id, meta: `ID ${a.id}${a.expires_at ? ` · ${dayjs(a.expires_at).format("YYYY-MM-DD HH:mm")} 过期` : ""}`, plan: a.plan_type, status: a.status })) });
     },
-
-    async reloadBrowser() {
-      if (this.browser.kind === "cpa") return;
-      try {
-        await this.loadBrowser();
-      } catch (error) {
-        toast(error.message);
-      }
-    },
-
-    get browserTotal() {
-      return this.browser.kind === "cpa" ? this.browserRows.length : this.browser.total;
-    },
-
+    async reloadBrowser() { if (this.browser.kind !== "cpa") try { await this.loadBrowser(); } catch (e) { toast(e.message); } },
+    get browserTotal() { return this.browser.kind === "cpa" ? this.browserRows.length : this.browser.total; },
     get browserRows() {
       if (this.browser.kind !== "cpa") return this.browser.rows;
-      const query = this.browser.query.toLowerCase();
-      return this.browser.rows.filter((row) => `${row.title} ${row.meta} ${row.plan ?? ""}`.toLowerCase().includes(query));
+      const q = this.browser.query.toLowerCase();
+      return this.browser.rows.filter((r) => `${r.title} ${r.meta} ${r.plan ?? ""}`.toLowerCase().includes(q));
     },
-
-    get browserPage() {
-      if (this.browser.kind !== "cpa") return this.browser.rows;
-      const { page, size } = this.browser;
-      return this.browserRows.slice((page - 1) * size, page * size);
-    },
-
-    get browserAll() {
-      return this.browserRows.length > 0 && this.browserRows.every((row) => this.browser.selected.includes(row.key));
-    },
-
+    get browserPage() { return this.browser.kind === "cpa" ? slicePage(this.browserRows, this.browser.page, this.browser.size) : this.browser.rows; },
+    get browserAll() { return this.browserPage.length > 0 && this.browserPage.every((r) => this.browser.selected.includes(r.key)); },
     toggleBrowserAll() {
-      const keys = this.browserRows.map((row) => row.key);
-      this.browser.selected = this.browserAll ? this.browser.selected.filter((key) => !keys.includes(key)) : [...new Set([...this.browser.selected, ...keys])];
+      const keys = this.browserPage.map((r) => r.key);
+      this.browser.selected = this.browserAll ? this.browser.selected.filter((k) => !keys.includes(k)) : [...new Set([...this.browser.selected, ...keys])];
     },
-
     async startSourceImport(all) {
-      const { kind, source, selected, query } = this.browser;
-      const { key, path, body } = SOURCES[kind];
+      const { kind, source, selected, query } = this.browser, { key, path, body } = SOURCES[kind];
       this.browser.starting = true;
       try {
         const { import_job } = await api(`${path}/${source.id}/import`, { method: "POST", body: all ? { all: true, search: query } : { [body]: selected } });
-        this[key] = this[key].map((item) => item.id === source.id ? { ...item, import_job } : item);
+        this[key] = this[key].map((x) => x.id === source.id ? { ...x, import_job } : x);
         this.browser.open = false;
         this.watchJobs(kind);
-      } catch (error) {
-        toast(error.message);
-      } finally {
-        this.browser.starting = false;
-      }
+      } catch (e) { toast(e.message); } finally { this.browser.starting = false; }
     },
   };
 });
 
-/* ---------- 页面：keys ---------- */
+/* ---------- 页面：keys & gallery ---------- */
 Alpine.data("keys", () => ({
-  items: [],
-  loading: true,
-  query: "",
-  page: 1,
-  size: 20,
-  form: { open: false, id: "", name: "", key: "", plan: "free", route: "web", error: "", saving: false },
-
-  async init() {
-    await this.load();
-  },
-
+  items: [], loading: true, query: "", page: 1, size: 20,
+  form: { open: false, id: "", name: "", key: "", plan: ["free"], route: ["web"], error: "", saving: false },
+  init() { this.load(); },
   async load() {
-    try {
-      this.items = (await api("/api/auth/users")).items;
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      this.loading = false;
-    }
+    try { this.items = (await api("/api/auth/users")).items; } catch (e) { toast(e.message); } finally { this.loading = false; }
   },
-
-  get filtered() {
-    return this.items.filter((item) => item.name.includes(this.query) || item.key.includes(this.query));
-  },
-
-  get paged() {
-    return this.filtered.slice((this.page - 1) * this.size, this.page * this.size);
-  },
-
-  openForm(item) {
-    this.form = { open: true, id: item?.id ?? "", name: item?.name ?? "", key: item?.key ?? "", plan: item?.plan ?? ["free"], route: item?.route ?? ["web"], error: "", saving: false };
-  },
-
+  get filtered() { return this.items.filter((x) => x.name.includes(this.query) || x.key.includes(this.query)); },
+  get safePage() { return clampPage(this.page, this.size, this.filtered.length); },
+  get paged() { return slicePage(this.filtered, this.page, this.size); },
+  openForm(it) { this.form = { open: true, id: it?.id ?? "", name: it?.name ?? "", key: it?.key ?? "", plan: [...(it?.plan ?? ["free"])], route: [...(it?.route ?? ["web"])], error: "", saving: false }; },
   async save() {
     this.form.saving = true;
     try {
-      const body = { name: this.form.name, key: this.form.key, plan: this.form.plan, route: this.form.route };
-      this.items = (await api(this.form.id ? `/api/auth/users/${this.form.id}` : "/api/auth/users", { method: "POST", body })).items;
+      const { id, name, key, plan, route } = this.form;
+      this.items = (await api(id ? `/api/auth/users/${id}` : "/api/auth/users", { method: "POST", body: { name, key, plan, route } })).items;
       this.form.open = false;
-    } catch (error) {
-      this.form.error = error.message;
-    } finally {
-      this.form.saving = false;
-    }
+    } catch (e) { this.form.error = e.message; } finally { this.form.saving = false; }
   },
-
-  async toggle(item, enabled) {
-    try {
-      this.items = (await api(`/api/auth/users/${item.id}`, { method: "POST", body: { enabled } })).items;
-    } catch (error) {
-      toast(error.message);
-      await this.load();
-    }
+  async toggle(it, enabled) {
+    try { this.items = (await api(`/api/auth/users/${it.id}`, { method: "POST", body: { enabled } })).items; }
+    catch (e) { toast(e.message); await this.load(); }
   },
-
-  async remove(item) {
-    if (!await confirmDialog({ title: "删除密钥", text: `删除「${item.name || item.key}」后，使用它的调用会立即失效。`, ok: "删除" })) return;
-    try {
-      this.items = (await api(`/api/auth/users/${item.id}`, { method: "DELETE" })).items;
-    } catch (error) {
-      toast(error.message);
-    }
+  async remove(it) {
+    if (!await confirmDialog({ title: "删除密钥", text: `删除「${it.name || it.key}」后，使用它的调用会立即失效。`, ok: "删除" })) return;
+    try { this.items = (await api(`/api/auth/users/${it.id}`, { method: "DELETE" })).items; } catch (e) { toast(e.message); }
   },
 }));
 
-/* ---------- 页面：gallery ---------- */
 Alpine.data("gallery", () => ({
-  items: [],
-  storage: null,
-  loading: true,
-  busy: null,
-  range: [],
-  view: "table",
-  page: 1,
-  size: 20,
-  selected: [],
-  byDate: { open: false, date: "" },
-  cleanup: { open: false, target: 500 },
-
-  init() {
-    this.load();
+  items: [], storage: null, loading: true, busy: null, range: [], view: "table", page: 1, size: 20, selected: [],
+  byDate: { open: false, date: "" }, cleanup: { open: false, target: 500 },
+  init() { this.load(); },
+  get filters() { const [start_date, end_date] = this.range; return { start_date, end_date }; },
+  get filtered() { return Boolean(this.range.length); },
+  get safePage() { return clampPage(this.page, this.size, this.items.length); },
+  get paged() { return slicePage(this.items, this.page, this.size); },
+  get pageSelected() { return this.paged.length > 0 && this.paged.every((x) => this.selected.includes(x.rel)); },
+  get allSelected() { return this.items.length > 0 && this.items.every((x) => this.selected.includes(x.rel)); },
+  get storageMetrics() {
+    const s = this.storage;
+    if (!s) return [];
+    return [
+      { label: "磁盘总量", icon: "hard-drive", value: fmtBytes(s.disk_total_mb * 1048576), meta: `已用 ${fmtBytes(s.disk_used_mb * 1048576)}` },
+      { label: "剩余空间", icon: "gauge", value: fmtBytes(s.disk_free_mb * 1048576), tone: s.disk_free_mb < 200 ? "text-danger" : s.disk_free_mb < 500 ? "text-warning" : "", meta: s.disk_total_mb > 0 ? `${(s.disk_free_mb / s.disk_total_mb * 100).toFixed(1)}% 可用` : "—" },
+      { label: "图片数量", icon: "images", value: fmtNumber(s.image_count) },
+      { label: "图片占用", icon: "layers", value: fmtBytes(s.image_size_bytes) },
+    ];
   },
-
-  get filters() {
-    const [start_date, end_date] = this.range;
-    return { start_date, end_date };
-  },
-
-  get filtered() {
-    return Boolean(this.range.length);
-  },
-
-  get paged() {
-    return this.items.slice((this.page - 1) * this.size, this.page * this.size);
-  },
-
-  get pageSelected() {
-    return this.paged.length > 0 && this.paged.every((item) => this.selected.includes(item.rel));
-  },
-
-  get allSelected() {
-    return this.items.length > 0 && this.items.every((item) => this.selected.includes(item.rel));
-  },
-
   async load() {
     this.loading = true;
     try {
-      const [list, storage] = await Promise.all([api(`/api/images?${new URLSearchParams(Object.entries(this.filters).filter(([, value]) => value))}`), api("/api/images/storage")]);
+      const [list, storage] = await Promise.all([api(`/api/images?${new URLSearchParams(Object.entries(this.filters).filter(([, v]) => v))}`), api("/api/images/storage")]);
       this.items = list.items;
       this.storage = storage;
-      this.selected = this.selected.filter((rel) => list.items.some((item) => item.rel === rel));
-      this.page = 1;
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      this.loading = false;
-    }
+      this.selected = this.selected.filter((r) => list.items.some((x) => x.rel === r));
+      this.page = clampPage(this.page, this.size, list.items.length);
+    } catch (e) { toast(e.message); } finally { this.loading = false; }
   },
-
-  async run(name, task) {
-    this.busy = name;
-    try {
-      await task();
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      this.busy = null;
-    }
-  },
-
-  toggle(rels, checked) {
-    this.selected = checked ? [...new Set([...this.selected, ...rels])] : this.selected.filter((rel) => !rels.includes(rel));
-  },
-
-  preview(item) {
-    lightbox(this.items.map((row) => ({ src: row.url, meta: `${fmtBytes(row.size)} · ${row.width} × ${row.height}` })), this.items.indexOf(item));
-  },
-
-  download(item) {
-    this.run(`download:${item.rel}`, async () => saveBlob(await api.blob(`/api/images/download/${item.rel}`), item.name));
-  },
-
-  downloadSelected() {
-    this.run("download", async () => saveBlob(await api.blob("/api/images/download", { method: "POST", body: { paths: [...this.selected] } }), "images.zip"));
-  },
-
+  async run(name, fn) { this.busy = name; try { await fn(); } catch (e) { toast(e.message); } finally { this.busy = null; } },
+  toggle(rels, on) { this.selected = on ? [...new Set([...this.selected, ...rels])] : this.selected.filter((r) => !rels.includes(r)); },
+  preview(it) { lightbox(this.items.map((r) => ({ src: r.url, meta: `${fmtBytes(r.size)} · ${r.width} × ${r.height}` })), this.items.indexOf(it)); },
+  download(it) { this.run(`download:${it.rel}`, async () => saveBlob(await api.blob(`/api/images/download/${it.rel}`), it.name)); },
+  downloadSelected() { this.run("download", async () => saveBlob(await api.blob("/api/images/download", { method: "POST", body: { paths: [...this.selected] } }), "images.zip")); },
   async remove(body, title, text) {
     if (!await confirmDialog({ title, text, ok: "删除" })) return;
-    await this.run("delete", async () => {
-      await api("/api/images/delete", { method: "POST", body });
-      await this.load();
-    });
+    await this.run("delete", async () => { await api("/api/images/delete", { method: "POST", body }); await this.load(); });
   },
-
-  async removeByDate() {
-    await this.run("delete", async () => {
-      await api("/api/images/delete", { method: "POST", body: { end_date: this.byDate.date, all_matching: true } });
-      this.byDate.open = false;
-      await this.load();
-    });
-  },
-
-  compress() {
-    this.run("compress", async () => {
-      const result = await api("/api/images/storage/compress", { method: "POST" });
-      toast(`已压缩 ${result.compressed} 张图片，节省 ${fmtBytes(result.saved_bytes)}`, "info");
-      await this.load();
-    });
-  },
-
-  async cleanupSpace() {
-    await this.run("cleanup", async () => {
-      const result = await api(`/api/images/storage/cleanup-to-target?target_free_mb=${this.cleanup.target}&dry_run=false`, { method: "POST" });
-      this.cleanup.open = false;
-      toast(`已删除 ${result.removed} 张图片，释放 ${result.freed_mb} MB`, "info");
-      await this.load();
-    });
-  },
+  removeByDate() { return this.run("delete", async () => { await api("/api/images/delete", { method: "POST", body: { end_date: this.byDate.date, all_matching: true } }); this.byDate.open = false; await this.load(); }); },
+  compress() { this.run("compress", async () => { const r = await api("/api/images/storage/compress", { method: "POST" }); toast(`已压缩 ${r.compressed} 张图片，节省 ${fmtBytes(r.saved_bytes)}`, "info"); await this.load(); }); },
+  cleanupSpace() { return this.run("cleanup", async () => { const r = await api(`/api/images/storage/cleanup-to-target?target_free_mb=${this.cleanup.target}&dry_run=false`, { method: "POST" }); this.cleanup.open = false; toast(`已删除 ${r.removed} 张图片，释放 ${r.freed_mb} MB`, "info"); await this.load(); }); },
 }));
 
 /* ---------- 页面：logs ---------- */
@@ -1650,184 +1006,86 @@ const LOG_STATUS = {
   success: { label: "完成", title: "调用完成", icon: "circle-check", tone: "text-success", badge: "badge-success", bar: "progress-success" },
   failed: { label: "失败", title: "调用失败", icon: "circle-x", tone: "text-danger", badge: "badge-error", bar: "progress-error" },
 };
-
-const LOG_FIELDS = {
-  duration_ms: "耗时（毫秒）",
-  ended_at: "结束时间",
-  endpoint: "调用地址",
-  key_id: "令牌 ID",
-  key_name: "令牌名称",
-  model: "模型",
-  request_text: "请求内容",
-  role: "角色",
-  stage: "当前阶段",
-  started_at: "开始时间",
-  status: "状态",
-  updated_at: "更新时间",
-};
+const LOG_FIELDS = { duration_ms: "耗时（毫秒）", ended_at: "结束时间", endpoint: "调用地址", key_id: "令牌 ID", key_name: "令牌名称", model: "模型", request_text: "请求内容", role: "角色", stage: "当前阶段", started_at: "开始时间", status: "状态", updated_at: "更新时间" };
 
 Alpine.data("logs", () => {
-  let timer;
-  let ticker;
-  let reqId = 0;
-  let synced = new Map();
-
+  let timer, ticker, reqId = 0, synced = new Map();
   return {
-    items: [],
-    total: 0,
-    page: 1,
-    size: 20,
-    range: [],
-    statusOptions: Object.entries(LOG_STATUS),
-    statusFilter: "",
-    selected: [],
-    loading: true,
-    error: "",
-    auto: true,
-    interval: "5",
-    detail: null,
-    detailTab: "overview",
-    refreshedAt: "",
-    now: performance.now(),
-    serverOffset: 0,
-    errorPopover: { open: false, text: "", style: "" },
-    label: (key) => LOG_FIELDS[key] ?? key,
-    status: (log) => LOG_STATUS[log.detail.status],
-    urls: (log) => log.detail.urls ?? [],
-    thumb: (url) => url.replace("/images/", "/image-thumbnails/"),
-    errorTip(log) {
-      if (log.detail.status !== "failed") return "";
-      let message = errorText(log.detail.error);
-      if (!message) {
-        const events = log.detail.events ?? [];
-        for (let i = events.length - 1; i >= 0; i--) {
-          message = errorText(events[i]?.detail?.error);
-          if (message) break;
-        }
-      }
-      message ||= log.detail.stage || "";
-      return message.length > 400 ? `${message.slice(0, 400)}…` : message;
+    items: [], total: 0, page: 1, size: 20, range: [], statusOptions: Object.entries(LOG_STATUS), statusFilter: "", selected: [],
+    loading: true, error: "", auto: true, interval: "5", detail: null, detailTab: "overview", refreshedAt: "",
+    now: performance.now(), serverOffset: 0, errorPopover: { open: false, text: "", style: "" },
+    label: (k) => LOG_FIELDS[k] ?? k, status: (l) => LOG_STATUS[l.detail.status] ?? LOG_STATUS.running, urls: (l) => l.detail.urls ?? [],
+    thumb: (u) => u.replace("/images/", "/image-thumbnails/"),
+    errorTip(l) {
+      if (l.detail.status !== "failed") return "";
+      let m = errorText(l.detail.error);
+      if (!m) for (let evs = l.detail.events ?? [], i = evs.length - 1; i >= 0 && !m; i--) m = errorText(evs[i]?.detail?.error);
+      m ||= l.detail.stage || "";
+      return m.length > 400 ? `${m.slice(0, 400)}…` : m;
     },
-    showErrorTip(log, el) {
-      const text = this.errorTip(log);
+    showErrorTip(l, el) {
+      const text = this.errorTip(l);
       if (!text) return;
-      const rect = el.getBoundingClientRect();
-      this.errorPopover = { open: true, text, style: `left:${rect.left}px;top:${rect.bottom + 8}px;visibility:hidden` };
+      const r = el.getBoundingClientRect();
+      this.errorPopover = { open: true, text, style: `left:${r.left}px;top:${r.bottom + 8}px;visibility:hidden` };
       this.$nextTick(() => {
-        const panel = this.$refs.errorTip;
-        if (!panel || !this.errorPopover.open) return;
-        const width = panel.offsetWidth;
-        const height = panel.offsetHeight;
-        const left = Math.max(8, Math.min(rect.left, innerWidth - width - 8));
-        const above = rect.top >= height + 16;
-        const top = above ? rect.top - height - 8 : Math.min(rect.bottom + 8, innerHeight - height - 8);
+        const p = this.$refs.errorTip;
+        if (!p || !this.errorPopover.open) return;
+        const left = Math.max(8, Math.min(r.left, innerWidth - p.offsetWidth - 8));
+        const top = r.top >= p.offsetHeight + 16 ? r.top - p.offsetHeight - 8 : Math.min(r.bottom + 8, innerHeight - p.offsetHeight - 8);
         this.errorPopover.style = `left:${left}px;top:${Math.max(8, top)}px`;
       });
     },
-    hideErrorTip() {
-      this.errorPopover.open = false;
+    hideErrorTip() { this.errorPopover.open = false; },
+    duration(l) {
+      if (l.detail.status !== "running") return l.detail.duration_ms;
+      if (typeof l.elapsed_ms === "number") return Math.round(l.elapsed_ms + (synced.has(l.id) ? Math.max(0, this.now - synced.get(l.id)) : 0));
+      const s = dayjs(l.time).valueOf();
+      return Number.isFinite(s) ? Math.max(0, Date.now() + this.serverOffset - s) : l.detail.duration_ms ?? 0;
     },
-    duration(log) {
-      if (log.detail.status !== "running") return log.detail.duration_ms;
-      if (typeof log.elapsed_ms === "number") {
-        const delta = synced.has(log.id) ? Math.max(0, this.now - synced.get(log.id)) : 0;
-        return Math.round(log.elapsed_ms + delta);
-      }
-      const start = dayjs(log.time).valueOf();
-      if (!Number.isFinite(start)) return log.detail.duration_ms ?? 0;
-      return Math.max(0, Date.now() + this.serverOffset - start);
-    },
-
     init() {
-      this.load();
-      this.schedule();
-      ticker = setInterval(() => {
-        if (!document.hidden && (this.items.some((log) => log.detail.status === "running") || this.detail?.detail.status === "running")) {
-          this.now = performance.now();
-        }
-      }, 1000);
+      this.load(); this.schedule();
+      ticker = setInterval(() => { if (!document.hidden && (this.items.some((l) => l.detail.status === "running") || this.detail?.detail.status === "running")) this.now = performance.now(); }, 1000);
       this.$watch("auto", () => this.schedule());
       this.$watch("interval", () => this.schedule());
       this.$watch("statusFilter", () => this.go(1, this.size));
     },
-
-    destroy() {
-      clearInterval(timer);
-      clearInterval(ticker);
-    },
-
-    schedule() {
-      clearInterval(timer);
-      if (this.auto) timer = setInterval(() => document.hidden || this.load(), this.interval * 1000);
-    },
-
+    destroy() { clearInterval(timer); clearInterval(ticker); },
+    schedule() { clearInterval(timer); if (this.auto) timer = setInterval(() => document.hidden || this.load(), this.interval * 1000); },
     async load() {
-      const id = ++reqId;
-      const [start_date, end_date] = this.range;
+      const id = ++reqId, [start_date, end_date] = this.range;
       try {
-        const data = await api(`/api/logs?${new URLSearchParams(Object.entries({ start_date, end_date, status: this.statusFilter, page: this.page, page_size: this.size }).filter(([, value]) => value))}`);
+        const d = await api(`/api/logs?${new URLSearchParams(Object.entries({ start_date, end_date, status: this.statusFilter, page: this.page, page_size: this.size }).filter(([, v]) => v))}`);
         if (id !== reqId) return;
-        const fetchedAt = performance.now();
-        if (data.server_time) this.serverOffset = dayjs(data.server_time).valueOf() - Date.now();
-        const nextSynced = new Map();
-        if (this.detail && synced.has(this.detail.id)) nextSynced.set(this.detail.id, synced.get(this.detail.id));
-        for (const log of data.items) nextSynced.set(log.id, fetchedAt);
-        synced = nextSynced;
-        this.now = fetchedAt;
-        this.items = data.items;
-        this.total = data.total;
-        if (this.detail) this.detail = data.items.find((log) => log.id === this.detail.id) ?? this.detail;
-        this.error = "";
-        this.refreshedAt = dayjs().format("HH:mm:ss");
-      } catch (error) {
-        if (id !== reqId) return;
-        this.error = error.message;
-      } finally {
-        if (id === reqId) this.loading = false;
-      }
+        if (d.total > 0 && !d.items.length && this.page > 1) { this.page = clampPage(this.page, this.size, d.total); return this.load(); }
+        const at = performance.now();
+        if (d.server_time) this.serverOffset = dayjs(d.server_time).valueOf() - Date.now();
+        const next = new Map();
+        if (this.detail && synced.has(this.detail.id)) next.set(this.detail.id, synced.get(this.detail.id));
+        for (const l of d.items) next.set(l.id, at);
+        synced = next;
+        Object.assign(this, { now: at, items: d.items, total: d.total, error: "", refreshedAt: dayjs().format("HH:mm:ss") });
+        if (this.detail) this.detail = d.items.find((l) => l.id === this.detail.id) ?? this.detail;
+      } catch (e) { if (id === reqId) this.error = e.message; }
+      finally { if (id === reqId) this.loading = false; }
     },
-
-    go(page, size) {
-      Object.assign(this, { page, size, selected: [] });
-      this.load();
-    },
-
-    get pageSelected() {
-      return this.items.length > 0 && this.items.every((log) => this.selected.includes(log.id));
-    },
-
+    go(page, size) { Object.assign(this, { page, size, selected: [] }); this.load(); },
+    get pageSelected() { return this.items.length > 0 && this.items.every((l) => this.selected.includes(l.id)); },
     async remove(ids) {
       if (!await confirmDialog({ title: ids.length > 1 ? "删除所选日志" : "删除日志", text: `删除 ${ids.length} 条日志后无法恢复。`, ok: "删除" })) return;
-      try {
-        await api("/api/logs/delete", { method: "POST", body: { ids } });
-        this.selected = this.selected.filter((id) => !ids.includes(id));
-        if (ids.includes(this.detail?.id)) this.detail = null;
-        await this.load();
-      } catch (error) {
-        toast(error.message);
-      }
+      try { await api("/api/logs/delete", { method: "POST", body: { ids } }); this.selected = this.selected.filter((x) => !ids.includes(x)); if (ids.includes(this.detail?.id)) this.detail = null; await this.load(); }
+      catch (e) { toast(e.message); }
     },
-
-    preview(log, index) {
-      lightbox(this.urls(log).map((src) => ({ src })), index);
-    },
-
+    preview(l, i) { lightbox(this.urls(l).map((src) => ({ src })), i); },
     get scalars() {
-      return Object.entries(this.detail.detail)
-        .filter(([key, value]) => !["urls", "events"].includes(key) && typeof value !== "object")
-        .map(([key, value]) => [key, ["started_at", "updated_at", "ended_at"].includes(key) ? fmtTime(value) : value]);
+      return Object.entries(this.detail.detail).filter(([k, v]) => !["urls", "events"].includes(k) && typeof v !== "object").map(([k, v]) => [k, ["started_at", "updated_at", "ended_at"].includes(k) ? fmtTime(v) : v]);
     },
-
-    get json() {
-      return JSON.stringify(this.detail.detail, null, 2);
-    },
-
-    format: (value) => typeof value === "object" ? JSON.stringify(value) : String(value),
+    get json() { return JSON.stringify(this.detail.detail, null, 2); },
+    format: (v) => typeof v === "object" ? JSON.stringify(v) : String(v),
   };
 });
 
 /* ---------- 页面：settings ---------- */
-/** 左侧分组：保存时只提交有改动的分组字段，服务端按字段合并。 */
 const SETTING_TABS = [
   { key: "global", label: "全局设置", fields: ["image_model_name", "default_upstream_model_name", "default_thinking_effort", "image_codex_model", "image_codex_image_model", "global_system_prompt"] },
   { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts"] },
@@ -1840,382 +1098,245 @@ const SETTING_TABS = [
 ];
 
 function normalizeSettingsConfig(raw) {
-  const next = JSON.parse(JSON.stringify(raw));
-  next.sensitive_words = Array.isArray(next.sensitive_words) ? next.sensitive_words : [];
-  next.sensitive_words_enabled = Boolean(next.sensitive_words_enabled);
-  next.sensitive_word_match_mode = next.sensitive_word_match_mode === "exact" ? "exact" : "fuzzy";
-  next.telegram = {
-    chat_id: next.telegram?.chat_id ?? "",
-    has_bot_token: Boolean(next.telegram?.has_bot_token),
-    bot_token: "",
-    clear_bot_token: false,
+  const n = clone(raw ?? {});
+  n.sensitive_words = Array.isArray(n.sensitive_words) ? n.sensitive_words : [];
+  n.sensitive_words_enabled = Boolean(n.sensitive_words_enabled);
+  n.sensitive_word_match_mode = n.sensitive_word_match_mode === "exact" ? "exact" : "fuzzy";
+  n.telegram = { chat_id: n.telegram?.chat_id ?? "", has_bot_token: Boolean(n.telegram?.has_bot_token), bot_token: "", clear_bot_token: false };
+  n.ai_review = { enabled: Boolean(n.ai_review?.enabled), base_url: n.ai_review?.base_url ?? "", has_api_key: Boolean(n.ai_review?.has_api_key), api_key: "", clear_api_key: false, model: n.ai_review?.model ?? "", prompt: n.ai_review?.prompt ?? "", scope: n.ai_review?.scope === "all" ? "all" : "image", review_images: Boolean(n.ai_review?.review_images), fail_open: n.ai_review?.fail_open !== false };
+  const mode = n.image_storage?.mode || "local";
+  n.image_storage = { mode, enabled: mode !== "local", webdav_url: n.image_storage?.webdav_url ?? "", webdav_username: n.image_storage?.webdav_username ?? "", has_webdav_password: Boolean(n.image_storage?.has_webdav_password), webdav_password: "", clear_webdav_password: false, webdav_root_path: n.image_storage?.webdav_root_path ?? "", public_base_url: n.image_storage?.public_base_url ?? "" };
+  const cl = n.proxy_runtime?.clearance ?? {};
+  n.proxy_runtime = {
+    enabled: Boolean(n.proxy_runtime?.enabled), egress_mode: n.proxy_runtime?.egress_mode || "direct", proxy_url: n.proxy_runtime?.proxy_url ?? "", resource_proxy_url: n.proxy_runtime?.resource_proxy_url ?? "",
+    clearance: { mode: cl.mode || "none", flaresolverr_url: cl.flaresolverr_url ?? "", timeout_sec: Number(cl.timeout_sec) || 60, refresh_interval: Number(cl.refresh_interval) || 1500, user_agent: cl.user_agent ?? "", has_cf_cookies: Boolean(cl.has_cf_cookies), has_cf_clearance: Boolean(cl.has_cf_clearance), cf_cookies: "", cf_clearance: "", clear_cf_cookies: false, clear_cf_clearance: false },
   };
-  next.ai_review = {
-    enabled: Boolean(next.ai_review?.enabled),
-    base_url: next.ai_review?.base_url ?? "",
-    has_api_key: Boolean(next.ai_review?.has_api_key),
-    api_key: "",
-    clear_api_key: false,
-    model: next.ai_review?.model ?? "",
-    prompt: next.ai_review?.prompt ?? "",
-    scope: next.ai_review?.scope === "all" ? "all" : "image",
-    review_images: Boolean(next.ai_review?.review_images),
-    fail_open: next.ai_review?.fail_open !== false,
-  };
-  return next;
+  return n;
 }
 
 function parseSensitiveWords(text) {
-  const seen = new Set();
-  const list = [];
+  const seen = new Set(), out = [];
   for (const line of String(text ?? "").split(/\r?\n/)) {
-    const word = line.trim();
-    if (!word) continue;
-    const key = word.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    list.push(word);
+    const w = line.trim(), k = w.toLowerCase();
+    if (w && !seen.has(k)) { seen.add(k); out.push(w); }
   }
-  return list;
+  return out;
 }
 
+const ON_OFF = [[true, "开启"], [false, "关闭"]];
+const toInt = (v, fb = 0) => { const n = Number(v); return Number.isFinite(n) ? Math.trunc(n) : fb; };
+
 Alpine.data("settings", () => ({
-  tabs: SETTING_TABS,
-  tab: "global",
-  config: null,
-  saved: null,
-  sensitiveWordsText: "",
-  busy: null,
-  targetUrl: "https://chatgpt.com",
-  reviewTestPrompt: "画一只在阳光下打盹的橘猫",
-  results: {},
-  onOff: [[true, "开启"], [false, "关闭"]],
-  sensitiveWordMatchModes: [["fuzzy", "模糊匹配"], ["exact", "完整匹配"]],
-  reviewScopes: [["image", "仅生图"], ["all", "全部请求"]],
-  reviewFailPolicies: [[true, "异常放行"], [false, "严格拦截"]],
-  thinking: [["auto", "自动"], ["standard", "标准"], ["extended", "扩展"], ["max", "最大"]],
-  storageModes: [["local", "仅本机"], ["webdav", "仅 WebDAV"], ["both", "本机和 WebDAV"]],
-  egressModes: [["direct", "直连"], ["single_proxy", "单代理 / WARP"]],
-  clearanceModes: [["none", "不启用"], ["manual", "手动 Cookie"], ["flaresolverr", "FlareSolverr"]],
-  imageNumbers: [
-    { key: "image_retention_days", label: "图片保留时间", desc: "超过该天数的生成图片会被自动清理。", unit: "天" },
-    { key: "image_poll_timeout_secs", label: "图片轮询超时", desc: "等待单次图片生成结果的最长时间。", unit: "秒" },
-    { key: "image_account_concurrency", label: "单账号图片并发", desc: "同一账号同时进行的图片任务数量上限。", unit: "个" },
-    { key: "image_account_retries", label: "失败换号重试", desc: "生图失败（内容违规除外）时更换账号重试的次数，0 为不重试。", unit: "次" },
-  ],
-  clearanceNumbers: [
-    { key: "timeout_sec", label: "获取超时", desc: "单次获取通行凭证允许等待的最长时间。" },
-    { key: "refresh_interval", label: "刷新间隔", desc: "通行凭证自动重新获取的间隔。" },
-  ],
-
-  init() {
-    this.load();
-  },
-
+  tabs: SETTING_TABS, tab: "global", config: null, saved: null, sensitiveWordsText: "", busy: null,
+  targetUrl: "https://chatgpt.com", reviewTestPrompt: "画一只在阳光下打盹的橘猫", results: {},
+  init() { this.load(); },
   async load() {
     try {
-      const { config } = await api("/api/settings");
-      this.config = normalizeSettingsConfig(config);
-      this.saved = JSON.parse(JSON.stringify(this.config));
+      this.config = normalizeSettingsConfig((await api("/api/settings")).config);
+      this.saved = clone(this.config);
       this.sensitiveWordsText = this.config.sensitive_words.join("\n");
       this.results = {};
-    } catch (error) {
-      toast(error.message);
-    }
+    } catch (e) { toast(e.message); }
   },
-
-  syncSensitiveWords() {
-    this.config.sensitive_words = parseSensitiveWords(this.sensitiveWordsText);
-  },
-
-  async run(name, task) {
-    this.busy = name;
-    try {
-      await task();
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      this.busy = null;
-    }
-  },
-
-  isDirty(tab) {
-    if (!this.config || !this.saved) return false;
-    return SETTING_TABS.find((item) => item.key === tab).fields.some((key) => JSON.stringify(this.config[key]) !== JSON.stringify(this.saved[key]));
-  },
-
-  get dirty() {
-    return SETTING_TABS.some((item) => this.isDirty(item.key));
-  },
-
-  undo() {
-    this.config = JSON.parse(JSON.stringify(this.saved));
-    this.sensitiveWordsText = this.config.sensitive_words.join("\n");
-    this.results = {};
-  },
-
-  async save() {
-    const fields = SETTING_TABS.filter((item) => this.isDirty(item.key)).flatMap((item) => item.fields);
+  async run(name, fn) { this.busy = name; try { await fn(); } catch (e) { toast(e.message); } finally { this.busy = null; } },
+  isDirty(t) { return Boolean(this.config && this.saved && SETTING_TABS.find((x) => x.key === t).fields.some((k) => JSON.stringify(this.config[k]) !== JSON.stringify(this.saved[k]))); },
+  get dirty() { return SETTING_TABS.some((x) => this.isDirty(x.key)); },
+  undo() { this.config = clone(this.saved); this.sensitiveWordsText = this.config.sensitive_words.join("\n"); this.results = {}; },
+  async save(onlyTab) {
+    const tabs = onlyTab ? SETTING_TABS.filter((x) => x.key === onlyTab && this.isDirty(x.key)) : SETTING_TABS.filter((x) => this.isDirty(x.key));
+    const fields = tabs.flatMap((x) => x.fields);
     if (!fields.length) return;
-    const { config } = await api("/api/settings", { method: "POST", body: Object.fromEntries(fields.map((key) => [key, this.config[key]])) });
-    const normalized = normalizeSettingsConfig(config);
-    fields.forEach((key) => {
-      this.config[key] = normalized[key];
-      this.saved[key] = JSON.parse(JSON.stringify(normalized[key]));
-    });
-    if (fields.includes("sensitive_words")) {
-      this.sensitiveWordsText = this.config.sensitive_words.join("\n");
-    }
+    const norm = normalizeSettingsConfig((await api("/api/settings", { method: "POST", body: Object.fromEntries(fields.map((k) => [k, this.config[k]])) })).config);
+    fields.forEach((k) => { this.config[k] = norm[k]; this.saved[k] = clone(norm[k]); });
+    if (fields.includes("sensitive_words")) this.sensitiveWordsText = this.config.sensitive_words.join("\n");
   },
-
+  get rows() {
+    const c = this.config;
+    if (!c) return [];
+    const ar = c.ai_review, tg = c.telegram, st = c.image_storage, pr = c.proxy_runtime, cl = pr.clearance;
+    const exact = c.sensitive_word_match_mode === "exact";
+    const map = {
+      global: [
+        { id: "img_m", kind: "input", mono: true, label: "生图模型名称", desc: "对外提供的生图模型名称，留空使用 gpt-image-2.6。", placeholder: "gpt-image-2.6", get: () => c.image_model_name, set: (v) => (c.image_model_name = v) },
+        { id: "up_m", kind: "input", mono: true, label: "默认上游模型", desc: "网页对话、网页生图和语音请求上游时使用的模型，auto 由上游自动选择。", placeholder: "auto", get: () => c.default_upstream_model_name, set: (v) => (c.default_upstream_model_name = v) },
+        { id: "eff", kind: "segment", label: "默认思考强度", desc: "模型名未指定思考强度时使用的级别。", options: [["auto", "自动"], ["standard", "标准"], ["extended", "扩展"], ["max", "最大"]], get: () => c.default_thinking_effort, set: (v) => (c.default_thinking_effort = v) },
+        { id: "cx_m", kind: "input", mono: true, label: "Codex 生图模型", desc: "Codex 线路生成图片时调用的模型。", placeholder: "gpt-6-luna", get: () => c.image_codex_model, set: (v) => (c.image_codex_model = v) },
+        { id: "cx_im", kind: "input", mono: true, label: "Codex 画图模型", desc: "Codex 线路实际生成图片的画图工具所用模型。", placeholder: "gpt-image-2.6", get: () => c.image_codex_image_model, set: (v) => (c.image_codex_image_model = v) },
+        { id: "sys", kind: "textarea", block: true, rows: 8, label: "全局附加指令", desc: "每次请求都会作为系统指令附加在对话最前面。", placeholder: "输入统一约束或角色设定", get: () => c.global_system_prompt, set: (v) => (c.global_system_prompt = v) },
+      ],
+      account: [
+        { id: "ref_m", kind: "number", unit: "分钟", label: "账号刷新间隔", desc: "自动刷新账号额度与状态的频率。", get: () => c.refresh_account_interval_minute, set: (v) => (c.refresh_account_interval_minute = toInt(v)) },
+        { id: "rm_inv", kind: "segment", label: "自动移除异常账号", desc: "账号失效或无法使用时从号池中移除。", options: ON_OFF, get: () => c.auto_remove_invalid_accounts, set: (v) => (c.auto_remove_invalid_accounts = v) },
+      ],
+      image: [
+        { id: "base", kind: "input", label: "图片访问地址", desc: "生成图片结果链接使用的地址前缀。", placeholder: "https://example.com", get: () => c.base_url, set: (v) => (c.base_url = v) },
+        { id: "ret", kind: "number", unit: "天", label: "图片保留时间", desc: "超过该天数的生成图片会被自动清理。", get: () => c.image_retention_days, set: (v) => (c.image_retention_days = toInt(v)) },
+        { id: "poll", kind: "number", unit: "秒", label: "图片轮询超时", desc: "等待单次图片生成结果的最长时间。", get: () => c.image_poll_timeout_secs, set: (v) => (c.image_poll_timeout_secs = toInt(v)) },
+        { id: "conc", kind: "number", unit: "个", label: "单账号图片并发", desc: "同一账号同时进行的图片任务数量上限。", get: () => c.image_account_concurrency, set: (v) => (c.image_account_concurrency = toInt(v)) },
+        { id: "retry", kind: "number", unit: "次", label: "失败换号重试", desc: "生图失败（内容违规除外）时更换账号重试的次数，0 为不重试。", get: () => c.image_account_retries, set: (v) => (c.image_account_retries = toInt(v)) },
+        { id: "rm_conv", kind: "segment", label: "任务结束后移除本地对话", desc: "图片任务完成、失败或超时后，隐藏对应的对话记录。", options: ON_OFF, get: () => c.remove_conversation_after_result, set: (v) => (c.remove_conversation_after_result = v) },
+        { id: "sw_en", kind: "segment", label: "启用敏感词拦截", desc: "开启后生图提示词命中敏感词列表时直接返回备用图片。", options: ON_OFF, get: () => c.sensitive_words_enabled, set: (v) => (c.sensitive_words_enabled = v) },
+        { id: "sw_mode", kind: "segment", label: "敏感词匹配方式", desc: exact ? "完整匹配：提示词去除首尾空白后与词条完全一致（不区分大小写）时命中。" : "模糊匹配：提示词包含任意词条（不区分大小写）时命中。", options: [["fuzzy", "模糊匹配"], ["exact", "完整匹配"]], disabled: !c.sensitive_words_enabled, get: () => c.sensitive_word_match_mode, set: (v) => (c.sensitive_word_match_mode = v) },
+        { id: "sw_list", kind: "textarea", block: true, mono: true, rows: 5, label: "敏感词列表", desc: exact ? "一行一个词条，提示词与任意词条完整匹配时直接返回备用图片。" : "一行一个关键词，提示词包含任意词条时直接返回备用图片。", placeholder: exact ? "一行一个词条，完整匹配时返回备用图片" : "一行一个关键词，模糊匹配时返回备用图片", disabled: !c.sensitive_words_enabled, get: () => this.sensitiveWordsText, set: (v) => { this.sensitiveWordsText = v; c.sensitive_words = parseSensitiveWords(v); } },
+      ],
+      review: [
+        { id: "rv_en", kind: "segment", label: "启用 AI 审核", desc: "开启后在请求进入上游账号前先调用审核模型，审核不通过将直接拒绝，减少违规内容触发风控或封号的风险。", options: ON_OFF, get: () => ar.enabled, set: (v) => (ar.enabled = v) },
+        { id: "rv_sc", kind: "segment", label: "审核范围", desc: "选择仅审核生图请求，或同时审核文本对话请求。", options: [["image", "仅生图"], ["all", "全部请求"]], get: () => ar.scope, set: (v) => (ar.scope = v) },
+        { id: "rv_im", kind: "segment", label: "审核参考图片", desc: "开启后图生图或带图请求会附带图片一并送审，需使用支持视觉理解的审核模型。", options: ON_OFF, get: () => ar.review_images, set: (v) => (ar.review_images = v) },
+        { id: "rv_fo", kind: "segment", label: "异常策略", desc: "审核服务异常、超时或返回结果不明确时的处理方式。", options: [[true, "异常放行"], [false, "严格拦截"]], get: () => ar.fail_open, set: (v) => (ar.fail_open = v) },
+        { id: "rv_url", kind: "input", mono: true, label: "Base URL", desc: "兼容 OpenAI Chat Completions 协议的接口地址。", placeholder: "https://api.openai.com", get: () => ar.base_url, set: (v) => { ar.base_url = v; this.results.review = null; } },
+        { id: "rv_key", kind: "input", mono: true, secret: true, label: "API Key", desc: ar.clear_api_key ? "保存后将清除已存 API Key。" : ar.has_api_key ? "已配置 API Key，留空保存不会清除；保存后不再显示原值。" : "调用审核模型使用的密钥。", placeholder: "sk-...", canClear: ar.has_api_key && !ar.clear_api_key && !ar.api_key, clear: () => (ar.clear_api_key = true), get: () => ar.api_key, set: (v) => { ar.api_key = v; if (v) ar.clear_api_key = false; this.results.review = null; } },
+        { id: "rv_mod", kind: "input", mono: true, label: "Model", desc: "用于执行内容安全判定的模型名称。", placeholder: "gpt-4o-mini", get: () => ar.model, set: (v) => { ar.model = v; this.results.review = null; } },
+        { id: "rv_pr", kind: "textarea", block: true, rows: 6, label: "审核提示词", desc: "留空时使用默认审核提示词，要求模型仅输出 ALLOW 或 REJECT。", placeholder: "判断用户请求是否允许。只回答 ALLOW 或 REJECT。", get: () => ar.prompt, set: (v) => { ar.prompt = v; this.results.review = null; } },
+        { id: "rv_test", kind: "test", res: "review", busyKey: "test-review", label: "测试审核", desc: "先保存当前设置，再使用测试提示词验证审核模型连通性与判定结果。", placeholder: "画一只在阳光下打盹的橘猫", btnDisabled: !ar.base_url || !ar.model || (!ar.api_key && (!ar.has_api_key || ar.clear_api_key)), get: () => this.reviewTestPrompt, set: (v) => (this.reviewTestPrompt = v), action: () => this.testAIReview() },
+      ],
+      telegram: [
+        { id: "tg_tok", kind: "input", mono: true, secret: true, label: "Bot Token", desc: tg.clear_bot_token ? "保存后将清除已存 Bot Token。" : tg.has_bot_token ? "已配置 Bot Token，留空保存不会清除；保存后不再显示原值。" : "填写后图片生成完成时自动异步推送到 Telegram。", placeholder: "123456:ABC-DEF...", canClear: tg.has_bot_token && !tg.clear_bot_token && !tg.bot_token, clear: () => (tg.clear_bot_token = true), get: () => tg.bot_token, set: (v) => { tg.bot_token = v; if (v) tg.clear_bot_token = false; } },
+        { id: "tg_cid", kind: "input", mono: true, label: "Chat ID", desc: "接收图片的会话或频道 ID；留空时自动从最近发送给 Bot 的消息中解析。", placeholder: "-1001234567890", get: () => tg.chat_id, set: (v) => (tg.chat_id = v) },
+      ],
+      storage: [
+        { id: "st_mode", kind: "segment", label: "保存位置", desc: "生成的图片保存在本机、WebDAV 或同时保存。", options: [["local", "仅本机"], ["webdav", "仅 WebDAV"], ["both", "本机和 WebDAV"]], get: () => st.mode, set: (v) => { st.mode = v; st.enabled = v !== "local"; } },
+        { id: "st_url", kind: "input", label: "WebDAV 地址", desc: "WebDAV 服务的访问地址。", placeholder: "https://example.com/dav", disabled: st.mode === "local", get: () => st.webdav_url, set: (v) => (st.webdav_url = v) },
+        { id: "st_usr", kind: "input", label: "用户名", desc: "登录 WebDAV 使用的用户名。", disabled: st.mode === "local", get: () => st.webdav_username, set: (v) => (st.webdav_username = v) },
+        { id: "st_pwd", kind: "input", secret: true, label: "密码", desc: st.clear_webdav_password ? "保存后将清除已存密码。" : st.has_webdav_password ? "已保存过密码，留空保存不会清除。" : "登录 WebDAV 使用的密码。", disabled: st.mode === "local", canClear: st.mode !== "local" && st.has_webdav_password && !st.clear_webdav_password && !st.webdav_password, clear: () => (st.clear_webdav_password = true), get: () => st.webdav_password, set: (v) => { st.webdav_password = v; if (v) st.clear_webdav_password = false; } },
+        { id: "st_root", kind: "input", label: "远端目录", desc: "图片在 WebDAV 中的保存目录。", placeholder: "chatgpt2api/images", disabled: st.mode === "local", get: () => st.webdav_root_path, set: (v) => (st.webdav_root_path = v) },
+        { id: "st_pub", kind: "input", label: "公开访问前缀", desc: "图片对外展示使用的地址前缀；不填写时通过本服务的 /images/ 地址访问。", placeholder: "https://cdn.example.com/images", disabled: st.mode === "local", get: () => st.public_base_url, set: (v) => (st.public_base_url = v) },
+        { id: "st_act", kind: "test", res: "storage", label: "连接与同步", desc: "先保存当前设置，再测试连接或把本机已有图片补传到 WebDAV。", disabled: st.mode === "local", buttons: [{ busyKey: "test-storage", icon: "cloud", label: "测试连接", action: () => this.testStorage() }, { busyKey: "sync", icon: "refresh-cw", label: "全量同步", action: () => this.syncStorage() }] },
+      ],
+      proxy: [
+        { id: "px_url", kind: "test", res: "proxy", busyKey: "test-proxy", label: "全局代理", desc: "未单独配置代理的账号统一使用该代理，支持 HTTP、HTTPS、SOCKS5。", placeholder: "http://127.0.0.1:7890", btnDisabled: !c.proxy, get: () => c.proxy, set: (v) => { c.proxy = v; this.results.proxy = null; }, action: () => this.testProxy() },
+      ],
+      clearance: [
+        { id: "cl_en", kind: "segment", label: "启用清障", desc: "请求被 Cloudflare 拦截时获取通行凭证后重试。", options: ON_OFF, get: () => pr.enabled, set: (v) => (pr.enabled = v) },
+        { id: "cl_eg", kind: "segment", label: "出站方式", desc: "使用 WARP 部署时选择单代理 / WARP。", options: [["direct", "直连"], ["single_proxy", "单代理 / WARP"]], disabled: !pr.enabled, get: () => pr.egress_mode, set: (v) => (pr.egress_mode = v) },
+        { id: "cl_px", kind: "test", res: "runtime", busyKey: "test-runtime", label: "清障代理地址", desc: "支持 http、https、socks5；带认证可写成 协议://账号:密码@主机:端口。", placeholder: "http://privoxy:8118", disabled: !pr.enabled || pr.egress_mode !== "single_proxy", btnDisabled: !pr.enabled, get: () => pr.proxy_url, set: (v) => (pr.proxy_url = v), action: () => this.testRuntimeProxy() },
+        { id: "cl_rpx", kind: "input", label: "资源代理地址", desc: "下载图片等资源时使用的代理；不填写时使用清障代理。", disabled: !pr.enabled || pr.egress_mode !== "single_proxy", get: () => pr.resource_proxy_url, set: (v) => (pr.resource_proxy_url = v) },
+        { id: "cl_md", kind: "segment", label: "凭证获取方式", desc: "手动填写 Cookie，或通过 FlareSolverr 自动获取。", options: [["none", "不启用"], ["manual", "手动 Cookie"], ["flaresolverr", "FlareSolverr"]], disabled: !pr.enabled, get: () => cl.mode, set: (v) => (cl.mode = v) },
+        { id: "cl_fs", kind: "input", label: "FlareSolverr 地址", desc: "容器部署时通常为 http://flaresolverr:8191。", placeholder: "http://flaresolverr:8191", disabled: !pr.enabled || cl.mode !== "flaresolverr", get: () => cl.flaresolverr_url, set: (v) => (cl.flaresolverr_url = v) },
+        { id: "cl_to", kind: "number", unit: "秒", label: "获取超时", desc: "单次获取通行凭证允许等待的最长时间。", disabled: !pr.enabled || cl.mode === "none", get: () => cl.timeout_sec, set: (v) => (cl.timeout_sec = toInt(v, 60)) },
+        { id: "cl_ri", kind: "number", unit: "秒", label: "刷新间隔", desc: "通行凭证自动重新获取的间隔。", disabled: !pr.enabled || cl.mode === "none", get: () => cl.refresh_interval, set: (v) => (cl.refresh_interval = toInt(v, 1500)) },
+        { id: "cl_ua", kind: "input", block: true, mono: true, label: "User-Agent", desc: "获取与使用通行凭证时携带的浏览器标识。", disabled: !pr.enabled || cl.mode === "none", get: () => cl.user_agent, set: (v) => (cl.user_agent = v) },
+        { id: "cl_ck", kind: "textarea", block: true, mono: true, rows: 3, label: "手动 Cookie", desc: cl.has_cf_cookies || cl.has_cf_clearance ? "已保存过 Cookie，留空保存不会清除；保存后不再显示原值。" : "保存后不再显示原值。", placeholder: "foo=bar; cf_clearance=...", disabled: !pr.enabled || cl.mode !== "manual", get: () => cl.cf_cookies, set: (v) => (cl.cf_cookies = v) },
+        { id: "cl_cf", kind: "input", mono: true, label: "单独 cf_clearance", desc: "只填写 cf_clearance 的值。", disabled: !pr.enabled || cl.mode !== "manual", get: () => cl.cf_clearance, set: (v) => (cl.cf_clearance = v) },
+        { id: "cl_test", kind: "test", res: "clearance", busyKey: "test-clearance", label: "测试获取凭证", desc: "先保存当前设置，再对目标地址获取一次通行凭证。", disabled: !pr.enabled || cl.mode === "none", btnDisabled: !pr.enabled || cl.mode === "none", get: () => this.targetUrl, set: (v) => (this.targetUrl = v), action: () => this.testClearance() },
+      ],
+    };
+    return map[this.tab] ?? [];
+  },
   testProxy() {
     this.run("test-proxy", async () => {
-      const { result } = await api("/api/proxy/test", { method: "POST", body: { url: this.config.proxy } });
-      this.results.proxy = { ok: result.ok, text: result.ok ? `连接正常：HTTP ${result.status}，${result.latency_ms} ms` : `连接失败：${result.error}` };
+      const { result: r } = await api("/api/proxy/test", { method: "POST", body: { url: this.config.proxy } });
+      this.results.proxy = { ok: r.ok, text: r.ok ? `连接正常：HTTP ${r.status}，${r.latency_ms} ms` : `连接失败：${r.error}` };
     });
   },
-
   testStorage() {
     this.run("test-storage", async () => {
-      await this.save();
-      const { result } = await api("/api/image-storage/test", { method: "POST", body: {} });
-      this.results.storage = { ok: result.ok, text: result.ok ? `连接可用：HTTP ${result.status}` : `连接失败：${result.error ?? `HTTP ${result.status}`}` };
+      await this.save("storage");
+      const { result: r } = await api("/api/image-storage/test", { method: "POST", body: {} });
+      this.results.storage = { ok: r.ok, text: r.ok ? `连接可用：HTTP ${r.status}` : `连接失败：${r.error ?? `HTTP ${r.status}`}` };
     });
   },
-
   syncStorage() {
     this.run("sync", async () => {
-      await this.save();
-      const { result } = await api("/api/image-storage/sync", { method: "POST", body: {} });
-      this.results.storage = { ok: !result.failed, text: `同步完成：上传 ${result.uploaded}，跳过 ${result.skipped}，失败 ${result.failed}` };
+      await this.save("storage");
+      const { result: r } = await api("/api/image-storage/sync", { method: "POST", body: {} });
+      this.results.storage = { ok: !r.failed, text: `同步完成：上传 ${r.uploaded}，跳过 ${r.skipped}，失败 ${r.failed}` };
     });
   },
-
   testRuntimeProxy() {
     this.run("test-runtime", async () => {
-      await this.save();
-      const { result } = await api("/api/proxy/test", { method: "POST", body: { url: "" } });
-      this.results.runtime = { ok: result.ok, text: result.ok ? `代理可用：HTTP ${result.status}，${result.latency_ms} ms，来源 ${result.proxy_source}` : `代理不可用：${result.error}（${result.latency_ms} ms）` };
+      await this.save("clearance");
+      const { result: r } = await api("/api/proxy/test", { method: "POST", body: { url: "" } });
+      this.results.runtime = { ok: r.ok, text: r.ok ? `代理可用：HTTP ${r.status}，${r.latency_ms} ms，来源 ${r.proxy_source}` : `代理不可用：${r.error}（${r.latency_ms} ms）` };
     });
   },
-
   testClearance() {
     this.run("test-clearance", async () => {
-      await this.save();
-      const { result } = await api("/api/proxy/clearance/test", { method: "POST", body: { target_url: this.targetUrl } });
-      this.results.clearance = { ok: result.ok, text: result.ok ? `获取成功：${result.has_cookies ? "已取得 Cookie" : "未取得 Cookie"}，${result.latency_ms} ms` : `获取失败：${result.error ?? result.status}（${result.latency_ms} ms）` };
+      await this.save("clearance");
+      try {
+        const { result: r } = await api("/api/proxy/clearance/test", { method: "POST", body: { target_url: this.targetUrl } });
+        this.results.clearance = { ok: r.ok, text: r.ok ? `获取成功：${r.cookie_count ?? 0} 个 Cookie${r.expires_at ? `，有效至 ${fmtTime(r.expires_at)}` : ""}` : `获取失败：${r.error ?? "未知原因"}` };
+      } catch (e) { this.results.clearance = { ok: false, text: `获取失败：${e.message}` }; }
     });
   },
-
   testAIReview() {
     this.run("test-review", async () => {
-      await this.save();
-      const { result } = await api("/api/ai-review/test", { method: "POST", body: { prompt: this.reviewTestPrompt } });
-      const decisionLabel = result.decision === "allow" ? "ALLOW（放行）" : result.decision === "reject" ? "REJECT（拒绝）" : result.raw || "未知";
-      this.results.review = {
-        ok: result.ok,
-        text: result.ok ? `测试通过：判定 ${decisionLabel}，${result.latency_ms} ms` : `测试失败：${result.error}${result.raw ? `（返回：${result.raw}）` : ""}（${result.latency_ms} ms）`,
-      };
+      await this.save("review");
+      const { result: r } = await api("/api/ai-review/test", { method: "POST", body: { prompt: this.reviewTestPrompt } });
+      const d = r.decision === "allow" ? "ALLOW（放行）" : r.decision === "reject" ? "REJECT（拒绝）" : r.raw || "未知";
+      this.results.review = { ok: r.ok, text: r.ok ? `测试通过：判定 ${d}，${r.latency_ms} ms` : `测试失败：${r.error}${r.raw ? `（返回：${r.raw}）` : ""}（${r.latency_ms} ms）` };
     });
   },
 }));
 
 /* ---------- 页面：docs ---------- */
 const docs = [
-  {
-    title: "模型列表", method: "GET", path: "/v1/models",
-    input: [["Authorization", "header", "Bearer <auth-key>。"]],
-    output: [["data", "array", "模型列表，包含 id、object、created、owned_by，生图模型额外带 type 为 image。"]],
-    example: (base, key) => `curl ${base}/v1/models \\
-  -H "Authorization: Bearer ${key}"`,
-  },
-  {
-    title: "聊天补全", method: "POST", path: "/v1/chat/completions",
-    input: [["model", "string", "模型名，例如 gpt-6-mini；图片生成请使用 /v1/images/generations 或 /v1/images/edits。"], ["messages", "array", "OpenAI 兼容消息数组。"], ["stream", "boolean", "可选，是否流式返回。"]],
-    output: [["id", "string", "响应 ID。"], ["choices", "array", "OpenAI 兼容 choices。"], ["usage", "object", "可选，token 使用信息。"]],
-    example: (base, key) => `curl ${base}/v1/chat/completions \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${key}" \\
-  -d '{"model":"gpt-6-mini","messages":[{"role":"user","content":"你好"}]}'`,
-  },
-  {
-    title: "Responses", method: "POST", path: "/v1/responses",
-    input: [["model", "string", "模型名。"], ["input", "string | array | object", "用户输入，图片生成会从中解析提示词。"], ["tools", "array", "可选，支持 web_search 联网搜索与 image_generation 图片生成。"], ["stream", "boolean", "可选，是否流式返回。"]],
-    output: [["id", "string", "响应 ID。"], ["output", "array", "Responses 兼容输出。"], ["status", "string", "响应状态。"]],
-    example: (base, key) => `curl ${base}/v1/responses \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${key}" \\
-  -d '{"model":"gpt-6-mini","input":"搜索 ChatGPT 最新动态","tools":[{"type":"web_search"}]}'`,
-  },
-  {
-    title: "图片生成", method: "POST", path: "/v1/images/generations",
-    input: [["prompt", "string", "图片生成提示词。"], ["model", "string", "可选，默认为生图模型。"], ["n", "number", "可选，生成数量，当前限制 1-4。"], ["size", "string", "可选，图片尺寸。"], ["quality", "string", "可选，默认 auto。"], ["response_format", "string", "可选，默认 b64_json。"]],
-    output: [["data", "array", "图片结果列表。"], ["data[].b64_json", "string", "base64 图片内容。"], ["data[].url", "string", "部分配置下返回图片 URL。"]],
-    example: (base, key) => `curl ${base}/v1/images/generations \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${key}" \\
-  -d '{"model":"gpt-image-2.6","prompt":"一张极简产品海报","n":1}'`,
-  },
-  {
-    title: "图片编辑", method: "POST", path: "/v1/images/edits",
-    input: [["image", "file | file[] | URL", "参考图，支持 multipart 上传，也支持 JSON 图片链接。"], ["prompt", "string", "编辑提示词。"], ["model", "string", "可选，默认为生图模型。"], ["n", "number", "可选，生成数量，当前限制 1-4。"], ["size", "string", "可选，图片尺寸。"], ["quality", "string", "可选，默认 auto。"]],
-    output: [["data", "array", "编辑后的图片结果列表。"], ["data[].b64_json", "string", "base64 图片内容。"], ["data[].url", "string", "部分配置下返回图片 URL。"]],
-    example: (base, key) => `curl ${base}/v1/images/edits \\
-  -H "Authorization: Bearer ${key}" \\
-  -F "model=gpt-image-2.6" \\
-  -F "prompt=改成赛博朋克夜景" \\
-  -F "image=@./input.png"`,
-  },
-  {
-    title: "语音合成", method: "POST", path: "/v1/audio/speech",
-    input: [["input", "string", "要合成的文本，必填。"], ["voice", "string", "可选，官网音色 juniper/maple/cove/breeze/orbit/glimmer/ember/fathom/vale，也兼容 alloy/ash/coral 等 OpenAI 音色名。"], ["response_format", "string", "可选，音频格式，默认 mp3。"], ["model", "string", "可选，仅回显用途。"]],
-    output: [["binary", "audio", "音频二进制内容，Content-Type 形如 audio/mpeg。"], ["error", "object", "失败时返回 { detail: { error } }。"]],
-    example: (base, key) => `curl ${base}/v1/audio/speech \\
-  -H "Authorization: Bearer ${key}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"gpt-tts","input":"你好，这是一段语音合成的测试。","voice":"alloy"}' \\
-  --output speech.mp3`,
-  },
-  {
-    title: "语音转写", method: "POST", path: "/v1/audio/transcriptions",
-    input: [["file", "file", "音频文件，必填，multipart 上传。"], ["response_format", "string", "可选，传 text 时返回纯文本。"], ["model", "string", "可选，仅回显用途。"]],
-    output: [["text", "string", "转写出的文本内容。"]],
-    example: (base, key) => `curl ${base}/v1/audio/transcriptions \\
-  -H "Authorization: Bearer ${key}" \\
-  -F "file=@speech.mp3" \\
-  -F "model=gpt-transcribe"`,
-  },
-  {
-    title: "任务状态查询", method: "GET", path: "/api/tasks?type={type}&ids={taskId1,taskId2}",
-    input: [["type", "string", "可选，逗号分隔任务类型：image_generation、image_edit。"], ["ids", "string", "可选，逗号分隔数据库任务 ID；不传则返回当前用户任务。"]],
-    output: [["items", "array", "任务列表，每个任务的 results 是关系化产物列表。"], ["missing_ids", "string[]", "查询指定 ids 时，返回未找到的任务 ID。"], ["items[].results[].url", "string", "图片或文件下载地址。"]],
-    example: (base, key) => `curl "${base}/api/tasks?type=image_generation&ids=<task_id>" \\
-  -H "Authorization: Bearer ${key}"`,
-  },
+  { title: "模型列表", method: "GET", path: "/v1/models", input: [["Authorization", "header", "Bearer <auth-key>。"]], output: [["data", "array", "模型列表，包含 id、object、created、owned_by，生图模型额外带 type 为 image。"]], example: (b, k) => `curl ${b}/v1/models \\\n  -H "Authorization: Bearer ${k}"` },
+  { title: "聊天补全", method: "POST", path: "/v1/chat/completions", input: [["model", "string", "模型名，例如 gpt-6-mini；图片生成请使用 /v1/images/generations 或 /v1/images/edits。"], ["messages", "array", "OpenAI 兼容消息数组。"], ["stream", "boolean", "可选，是否流式返回。"]], output: [["id", "string", "响应 ID。"], ["choices", "array", "OpenAI 兼容 choices。"], ["usage", "object", "可选，token 使用信息。"]], example: (b, k) => `curl ${b}/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${k}" \\\n  -d '{"model":"gpt-6-mini","messages":[{"role":"user","content":"你好"}]}'` },
+  { title: "Responses", method: "POST", path: "/v1/responses", input: [["model", "string", "模型名。"], ["input", "string | array | object", "用户输入，图片生成会从中解析提示词。"], ["tools", "array", "可选，支持 web_search 联网搜索与 image_generation 图片生成。"], ["stream", "boolean", "可选，是否流式返回。"]], output: [["id", "string", "响应 ID。"], ["output", "array", "Responses 兼容输出。"], ["status", "string", "响应状态。"]], example: (b, k) => `curl ${b}/v1/responses \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${k}" \\\n  -d '{"model":"gpt-6-mini","input":"搜索 ChatGPT 最新动态","tools":[{"type":"web_search"}]}'` },
+  { title: "图片生成", method: "POST", path: "/v1/images/generations", input: [["prompt", "string", "图片生成提示词。"], ["model", "string", "可选，默认为生图模型。"], ["n", "number", "可选，生成数量，当前限制 1-4。"], ["size", "string", "可选，图片尺寸。"], ["quality", "string", "可选，默认 auto。"], ["response_format", "string", "可选，默认 b64_json。"]], output: [["data", "array", "图片结果列表。"], ["data[].b64_json", "string", "base64 图片内容。"], ["data[].url", "string", "部分配置下返回图片 URL。"]], example: (b, k) => `curl ${b}/v1/images/generations \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${k}" \\\n  -d '{"model":"gpt-image-2.6","prompt":"一张极简产品海报","n":1}'` },
+  { title: "图片编辑", method: "POST", path: "/v1/images/edits", input: [["image", "file | file[] | URL", "参考图，支持 multipart 上传，也支持 JSON 图片链接。"], ["prompt", "string", "编辑提示词。"], ["model", "string", "可选，默认为生图模型。"], ["n", "number", "可选，生成数量，当前限制 1-4。"], ["size", "string", "可选，图片尺寸。"], ["quality", "string", "可选，默认 auto。"]], output: [["data", "array", "编辑后的图片结果列表。"], ["data[].b64_json", "string", "base64 图片内容。"], ["data[].url", "string", "部分配置下返回图片 URL。"]], example: (b, k) => `curl ${b}/v1/images/edits \\\n  -H "Authorization: Bearer ${k}" \\\n  -F "model=gpt-image-2.6" \\\n  -F "prompt=改成赛博朋克夜景" \\\n  -F "image=@./input.png"` },
+  { title: "语音合成", method: "POST", path: "/v1/audio/speech", input: [["input", "string", "要合成的文本，必填。"], ["voice", "string", "可选，官网音色 juniper/maple/cove/breeze/orbit/glimmer/ember/fathom/vale，也兼容 alloy/ash/coral 等 OpenAI 音色名。"], ["response_format", "string", "可选，音频格式，默认 mp3。"], ["model", "string", "可选，仅回显用途。"]], output: [["binary", "audio", "音频二进制内容，Content-Type 形如 audio/mpeg。"], ["error", "object", "失败时返回 { detail: { error } }。"]], example: (b, k) => `curl ${b}/v1/audio/speech \\\n  -H "Authorization: Bearer ${k}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"gpt-tts","input":"你好，这是一段语音合成的测试。","voice":"alloy"}' \\\n  --output speech.mp3` },
+  { title: "语音转写", method: "POST", path: "/v1/audio/transcriptions", input: [["file", "file", "音频文件，必填，multipart 上传。"], ["response_format", "string", "可选，传 text 时返回纯文本。"], ["model", "string", "可选，仅回显用途。"]], output: [["text", "string", "转写出的文本内容。"]], example: (b, k) => `curl ${b}/v1/audio/transcriptions \\\n  -H "Authorization: Bearer ${k}" \\\n  -F "file=@speech.mp3" \\\n  -F "model=gpt-transcribe"` },
+  { title: "任务状态查询", method: "GET", path: "/api/tasks?type={type}&ids={taskId1,taskId2}", input: [["type", "string", "可选，逗号分隔任务类型：image_generation、image_edit。"], ["ids", "string", "可选，逗号分隔数据库任务 ID；不传则返回当前用户任务。"]], output: [["items", "array", "任务列表，每个任务的 results 是关系化产物列表。"], ["missing_ids", "string[]", "查询指定 ids 时，返回未找到的任务 ID。"], ["items[].results[].url", "string", "图片或文件下载地址。"]], example: (b, k) => `curl "${b}/api/tasks?type=image_generation&ids=<task_id>" \\\n  -H "Authorization: Bearer ${k}"` },
 ];
 
 Alpine.data("docs", () => ({
-  docs,
-  base: location.origin,
-  key: session.get().key,
-  models: [],
-  guides: [["overview", "接入说明"], ["authentication", "身份认证"], ["models", "可用模型"]],
-  active: "overview",
-
-  init() {
-    api("/v1/models").then((result) => this.models = result.data.map((model) => model.id)).catch((error) => toast(error.message));
-  },
-
-  jump(id) {
-    this.active = id;
-    document.getElementById(id).scrollIntoView({ behavior: "smooth" });
-  },
+  docs, base: location.origin, key: session.get()?.key ?? "", models: [],
+  guides: [["overview", "接入说明"], ["authentication", "身份认证"], ["models", "可用模型"]], active: "overview",
+  init() { api("/v1/models").then((r) => (this.models = r.data.map((m) => m.id))).catch((e) => toast(e.message)); },
+  jump(id) { this.active = id; document.getElementById(id)?.scrollIntoView({ behavior: "smooth" }); },
 }));
 
 /* ---------- 路由与全局状态 ---------- */
 const ADMIN = "admin";
-
-/** 路由表：page 对应 index.html 中的 <template id="page-<page>"> 与同名 Alpine 组件，role 为可访问角色，bare 表示不显示侧栏。 */
 const routes = {
-  "/login": { page: "login", bare: true },
-  "/overview": { page: "overview", role: ADMIN },
-  "/chat": { page: "chat" },
-  "/accounts": { page: "accounts", role: ADMIN },
-  "/keys": { page: "keys", role: ADMIN },
-  "/gallery": { page: "gallery", role: ADMIN },
-  "/logs": { page: "logs", role: ADMIN },
-  "/settings": { page: "settings", role: ADMIN },
-  "/docs": { page: "docs", role: ADMIN },
+  "/login": { page: "login", bare: true }, "/overview": { page: "overview", role: ADMIN }, "/chat": { page: "chat" },
+  "/accounts": { page: "accounts", role: ADMIN }, "/keys": { page: "keys", role: ADMIN }, "/gallery": { page: "gallery", role: ADMIN },
+  "/logs": { page: "logs", role: ADMIN }, "/settings": { page: "settings", role: ADMIN }, "/docs": { page: "docs", role: ADMIN },
 };
-
 const adminNav = [
-  { group: "创作" },
-  { path: "/chat", label: "创作台", icon: "message-circle" },
-  { group: "管理" },
-  { path: "/overview", label: "概览", icon: "layout-dashboard" },
-  { path: "/accounts", label: "号池", icon: "users-round" },
-  { path: "/keys", label: "密钥", icon: "key-round" },
-  { path: "/gallery", label: "图库", icon: "images" },
-  { path: "/logs", label: "日志", icon: "scroll-text" },
-  { path: "/settings", label: "设置", icon: "settings-2" },
-  { group: "文档" },
-  { path: "/docs", label: "API", icon: "book-open" },
+  { group: "创作" }, { path: "/chat", label: "创作台", icon: "message-circle" },
+  { group: "管理" }, { path: "/overview", label: "概览", icon: "layout-dashboard" }, { path: "/accounts", label: "号池", icon: "users-round" },
+  { path: "/keys", label: "密钥", icon: "key-round" }, { path: "/gallery", label: "图库", icon: "images" }, { path: "/logs", label: "日志", icon: "scroll-text" }, { path: "/settings", label: "设置", icon: "settings-2" },
+  { group: "文档" }, { path: "/docs", label: "API", icon: "book-open" },
 ];
-
 const homeOf = (role) => role === ADMIN ? "/overview" : "/chat";
 
 function parseChangelog(content) {
   return content.split(/^## /m).slice(1).map((block) => {
-    const [title, ...lines] = block.split("\n");
-    const [version, date = ""] = title.split(" - ");
-    const items = lines.flatMap((line) => {
-      const match = line.match(/^\+ \[(.+?)\] (.+)$/);
-      return match ? [{ type: match[1], content: match[2] }] : [];
-    });
+    const [title, ...lines] = block.split("\n"), [version, date = ""] = title.split(" - ");
+    const items = lines.flatMap((l) => { const m = l.match(/^\+ \[(.+?)\] (.+)$/); return m ? [{ type: m[1], content: m[2] }] : []; });
     return { version, date, items };
-  }).filter((release) => release.items.length);
+  }).filter((r) => r.items.length);
 }
 
 Alpine.store("app", {
-  session: session.get(),
-  dark: localStorage.getItem(THEME_KEY) === "dark",
-  path: "",
-  bare: true,
-  navOpen: false,
-  version: "",
-  latest: "",
-  releases: [],
-  releasesOpen: false,
-  checking: false,
-  get admin() {
-    return this.session?.role === ADMIN;
-  },
-  get nav() {
-    return !this.bare && this.admin;
-  },
-  get navItems() {
-    return adminNav;
-  },
+  session: session.get(), dark: localStorage.getItem(THEME_KEY) === "dark", path: "", bare: true, navOpen: false,
+  version: "", latest: "", releases: [], releasesOpen: false, checking: false,
+  get admin() { return this.session?.role === ADMIN; },
+  get nav() { return !this.bare && this.admin; },
+  get navItems() { return adminNav; },
   get hasUpdate() {
-    const [latest, current] = [this.latest, this.version].map((value) => value.split(".").map(Number));
-    const index = latest.findIndex((value, position) => value !== current[position]);
-    return Boolean(this.latest) && index >= 0 && latest[index] > current[index];
+    const [l, c] = [this.latest, this.version].map((v) => v.split(".").map(Number));
+    const i = l.findIndex((v, idx) => v !== c[idx]);
+    return Boolean(this.latest) && i >= 0 && l[i] > c[i];
   },
   async openReleases() {
-    this.releasesOpen = true;
-    this.checking = true;
-    const base = "https://raw.githubusercontent.com/basketikun/chatgpt2api/main";
-    const [version, changelog] = await Promise.all([fetch(`${base}/VERSION`).then((r) => r.text()), fetch(`${base}/CHANGELOG.md`).then((r) => r.text())]).finally(() => this.checking = false);
-    this.latest = version.split("\n")[0];
-    this.releases = parseChangelog(changelog);
+    this.releasesOpen = true; this.checking = true;
+    try {
+      const base = "https://raw.githubusercontent.com/basketikun/chatgpt2api/main";
+      const [ver, log] = await Promise.all([fetch(`${base}/VERSION`).then((r) => r.text()), fetch(`${base}/CHANGELOG.md`).then((r) => r.text())]);
+      this.latest = ver.split("\n")[0];
+      this.releases = parseChangelog(log);
+    } catch (e) { toast(e.message); } finally { this.checking = false; }
   },
-  toggleTheme() {
-    this.dark = !this.dark;
-    localStorage.setItem(THEME_KEY, this.dark ? "dark" : "light");
-    applyTheme(this.dark);
-  },
-  logout() {
-    session.clear();
-    this.session = null;
-    navigate("/login");
-  },
+  toggleTheme() { this.dark = !this.dark; localStorage.setItem(THEME_KEY, this.dark ? "dark" : "light"); applyTheme(this.dark); },
+  logout() { session.clear(); this.session = null; navigate("/login"); },
 });
 
 Alpine.store("toast", { items: [] });
-
-Alpine.store("confirm", {
-  open: false,
-  title: "",
-  text: "",
-  ok: "",
-  danger: true,
-  resolve: null,
-  done(result) {
-    this.open = false;
-    this.resolve(result);
-  },
-});
-
+Alpine.store("confirm", { open: false, title: "", text: "", ok: "", danger: true, resolve: null, done(r) { this.open = false; this.resolve?.(r); } });
 Alpine.store("lightbox", { open: false, images: [], index: 0, zoom: false });
 
 Alpine.magic("time", () => fmtTime);
@@ -2224,12 +1345,16 @@ Alpine.magic("num", () => fmtNumber);
 Alpine.magic("bytes", () => fmtBytes);
 Alpine.magic("duration", () => fmtDuration);
 Alpine.magic("md", () => markdown);
-Alpine.magic("copy", (el) => (text) => copyText(text, el));
+Alpine.magic("copy", (el) => (t) => copyText(t, el));
 Alpine.magic("go", () => navigate);
 
-/** 切换页面：校验登录与角色后加载页面模板和脚本，渲染进主内容区。 */
 function navigate(target, replace = false) {
   const app = Alpine.store("app");
+  app.releasesOpen = false;
+  app.navOpen = false;
+  Alpine.store("lightbox").open = false;
+  const cfm = Alpine.store("confirm");
+  if (cfm.open) cfm.done(false);
   app.session = session.get();
   let path = target;
   const route = routes[path];
@@ -2239,21 +1364,20 @@ function navigate(target, replace = false) {
   app.path = path;
   const { page, bare = false } = routes[path];
   app.bare = bare;
-  document.getElementById("view").innerHTML = document.getElementById(`page-${page}`).innerHTML;
-  document.getElementById("view").scrollTop = 0;
+  const view = document.getElementById("view");
+  view.innerHTML = document.getElementById(`page-${page}`).innerHTML;
+  view.scrollTop = 0;
 }
 
-document.addEventListener("click", (event) => {
-  const link = event.target.closest("a[href^='/']");
-  if (!link || link.target || link.hasAttribute("download") || event.metaKey || event.ctrlKey) return;
-  event.preventDefault();
-  navigate(link.getAttribute("href"));
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a[href^='/']");
+  if (!a || a.target || a.hasAttribute("download") || e.metaKey || e.ctrlKey) return;
+  e.preventDefault();
+  navigate(a.getAttribute("href"));
 });
-
 addEventListener("popstate", () => location.pathname !== Alpine.store("app").path && navigate(location.pathname, true));
 
 window.Alpine = Alpine;
 Alpine.start();
-fetch("/version").then((response) => response.json()).then((data) => Alpine.store("app").version = data.version);
+fetch("/version").then((r) => r.json()).then((d) => (Alpine.store("app").version = d.version)).catch(() => {});
 navigate(location.pathname, true);
-
