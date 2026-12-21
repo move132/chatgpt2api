@@ -153,7 +153,7 @@ func TestImageHTTPIntegration(t *testing.T) {
 		assertImages(t, decodeResponse(t, response)["data"])
 	})
 
-	for _, model := range []string{"gpt-image-2.6"} {
+	for _, model := range []string{"auto"} {
 		for _, stream := range []bool{false, true} {
 			t.Run("responses image", func(t *testing.T) {
 				response := api.json(t, "/v1/responses", map[string]any{

@@ -169,6 +169,11 @@ func (h *AIHandler) responses(c *gin.Context) {
 		model = "auto"
 		body["model"] = model
 	}
+	if h.service != nil && h.service.IsImageModel(model) {
+		logImageJSONRequest(c, body)
+		writeError(c, http.StatusBadRequest, errors.New("image model is not supported on /v1/responses; use /v1/images/generations or /v1/images/edits instead"))
+		return
+	}
 	isImageGeneration := hasResponseImageGenerationTool(body)
 	var callLog *service.CallLog
 	if isImageGeneration {
@@ -342,6 +347,11 @@ func (h *AIHandler) messages(c *gin.Context) {
 	model, _ := body["model"].(string)
 	if model == "" {
 		model = "auto"
+	}
+	if h.service != nil && h.service.IsImageModel(model) {
+		logImageJSONRequest(c, body)
+		writeError(c, http.StatusBadRequest, errors.New("image model is not supported on /v1/messages; use /v1/images/generations or /v1/images/edits instead"))
+		return
 	}
 	messages := protocol.AnthropicMessages(body["messages"], body["system"])
 	if err := decodeMessageImages(c.Request.Context(), messages); err != nil {

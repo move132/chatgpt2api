@@ -263,6 +263,78 @@ func TestChatCompletionsRejectsImageRequestsAndLogs(t *testing.T) {
 	}
 }
 
+func TestResponsesAndMessagesRejectImageModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var logBuf bytes.Buffer
+	handlerLogMu.Lock()
+	handlerLogOutput = &logBuf
+	handlerLogMu.Unlock()
+	defer func() {
+		handlerLogMu.Lock()
+		handlerLogOutput = nil
+		handlerLogMu.Unlock()
+	}()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	_ = os.WriteFile(cfgPath, []byte("api-key: test\nimage_model_name: gpt-image-2.6\n"), 0600)
+	t.Setenv("CHATGPT2API_AUTH_KEY", "")
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aiSvc := service.NewAIService(nil, nil, nil, nil, nil, cfg)
+	h := NewAIHandler(aiSvc, nil)
+
+	for _, tc := range []struct {
+		name     string
+		path     string
+		handler  func(*gin.Context)
+		body     map[string]any
+		wantText string
+	}{
+		{
+			name:     "responses_image_model",
+			path:     "/v1/responses",
+			handler:  h.responses,
+			body:     map[string]any{"model": "gpt-image-2.6", "input": "draw"},
+			wantText: "image model is not supported on /v1/responses; use /v1/images/generations or /v1/images/edits instead",
+		},
+		{
+			name:     "responses_image_model_with_tool",
+			path:     "/v1/responses",
+			handler:  h.responses,
+			body:     map[string]any{"model": "gpt-image-2.6", "input": "draw", "tools": []any{map[string]any{"type": "image_generation"}}},
+			wantText: "image model is not supported on /v1/responses; use /v1/images/generations or /v1/images/edits instead",
+		},
+		{
+			name:     "messages_image_model",
+			path:     "/v1/messages",
+			handler:  h.messages,
+			body:     map[string]any{"model": "gpt-image-2.6", "messages": []any{map[string]any{"role": "user", "content": "draw"}}},
+			wantText: "image model is not supported on /v1/messages; use /v1/images/generations or /v1/images/edits instead",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logBuf.Reset()
+			raw, _ := json.Marshal(tc.body)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(raw))
+			c.Request.Header.Set("Content-Type", "application/json")
+			tc.handler(c)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body = %s", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), tc.wantText) {
+				t.Fatalf("unexpected error body: %s", rec.Body.String())
+			}
+			if !strings.Contains(logBuf.String(), "image_generation_incoming_request") {
+				t.Fatalf("expected incoming image request log, got: %s", logBuf.String())
+			}
+		})
+	}
+}
+
 func TestImageRequestFromMessagesSkipsSystemPrompt(t *testing.T) {
 	messages := []map[string]any{
 		{"role": "system", "content": "You are a helpful assistant"},
