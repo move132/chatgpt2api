@@ -184,6 +184,9 @@ func readConversationSSEState(reader io.Reader, delta func(string) error, requir
 			}
 		}
 		if streamErr := sseEventError(event, eventType); streamErr != nil {
+			if !requireText {
+				return state, webSSEError(streamErr, event)
+			}
 			return state, streamErr
 		}
 		if blocked, msg := sseModerationBlocked(event, eventType); blocked {
@@ -214,6 +217,9 @@ func readConversationSSEState(reader io.Reader, delta func(string) error, requir
 					state.ToolInvoked = true
 				}
 				if msgErr := structuredMessageError(rawMessage); msgErr != nil {
+					if !requireText {
+						return state, webSSEError(msgErr, rawMessage)
+					}
 					return state, msgErr
 				}
 				if !requireText && assistantMessage(event) == nil {
@@ -232,7 +238,7 @@ func readConversationSSEState(reader io.Reader, delta func(string) error, requir
 			nonFinalActive, nonFinalText = false, ""
 		} else if !requireText && nonFinalActive {
 			nonFinalText = applyConversationTextPatch(event, nonFinalText)
-			if isToolCallParamsJSON(nonFinalText) {
+			if IsToolCallParamsJSON(nonFinalText) {
 				state.ToolInvoked = true
 			}
 			if notice := strings.TrimSpace(nonFinalText); IsContentPolicyMessage(notice) {
@@ -278,7 +284,7 @@ func readConversationSSEState(reader io.Reader, delta func(string) error, requir
 			next = strings.TrimPrefix(text, current)
 		}
 		current = text
-		if isToolCallParamsJSON(current) {
+		if IsToolCallParamsJSON(current) {
 			state.ToolInvoked = true
 		}
 		if next != "" && delta != nil {
@@ -442,6 +448,33 @@ func extractErrorValue(raw any) (string, bool) {
 	}
 }
 
+// Web 生图流的错误码和提示可能分开返回。保留原错误，以便调用方继续识别内容违规和快速失败。
+func webSSEError(err *ImageGenerationError, event map[string]any) error {
+	if err.PolicyViolation {
+		return err
+	}
+	metadata, _ := event["metadata"].(map[string]any)
+	var details []string
+	for _, value := range []map[string]any{event, metadata} {
+		nested, _ := value["error"].(map[string]any)
+		for _, field := range []string{
+			errorStringField(value, "error_code", "code"),
+			errorStringField(value, "error"),
+			errorStringField(nested, "code", "error_code", "reason", "type"),
+			errorStringField(value, "message", "detail"),
+			errorStringField(nested, "message", "detail"),
+		} {
+			if field != "" && field != err.Message {
+				details = append(details, field)
+			}
+		}
+	}
+	if len(details) > 0 {
+		return fmt.Errorf("ChatGPT SSE upstream error: %s: %w", strings.Join(details, " "), err)
+	}
+	return fmt.Errorf("ChatGPT SSE upstream error: %w", err)
+}
+
 func sseEventError(event map[string]any, eventType string) *ImageGenerationError {
 	errText, errPolicy := extractErrorValue(event["error"])
 	codeText, codePolicy := extractErrorValue(event["error_code"])
@@ -510,7 +543,7 @@ func messageInvokesImageTool(message map[string]any) bool {
 	if recipient == "image_gen" || strings.HasPrefix(recipient, "t2uay3k") || strings.Contains(recipient, "image_gen") {
 		return true
 	}
-	return isToolCallParamsJSON(messageText(message))
+	return IsToolCallParamsJSON(messageText(message))
 }
 
 func messageGeneratedImageIDs(message map[string]any) []string {
@@ -556,7 +589,7 @@ func structuredMessageError(message map[string]any) *ImageGenerationError {
 		return nil
 	}
 	text := strings.TrimSpace(messageText(message))
-	if text != "" && isToolCallParamsJSON(text) && !statusErr && !contentErr {
+	if text != "" && IsToolCallParamsJSON(text) && !statusErr && !contentErr {
 		return nil
 	}
 	policy := metaPolicy || codePolicy || msgPolicy

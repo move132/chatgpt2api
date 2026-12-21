@@ -106,6 +106,12 @@ image:
   account_concurrency: 3
   # 生图失败（非内容违规）时更换账号重试的次数
   account_retries: 2
+  # 账号调度。static 沿用剩余额度，dynamic 根据上传和生图的冷却时间分配账号
+  scheduling_mode: static
+  # 动态调度时单账号每日生图软上限，按北京时间自然日统计，0 表示不限制
+  account_daily_limit: 0
+  # 按保留天数清理 WebDAV 上的过期图片，开启后也会清理已保存的历史图片
+  cleanup_webdav: false
   # Codex 线路生图使用的模型
   codex_model: gpt-6-luna
   # Codex 线路画图工具使用的模型

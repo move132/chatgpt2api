@@ -19,6 +19,7 @@ type File struct {
 	Local       bool   `gorm:"not null"`
 	WebDAV      bool   `gorm:"not null"`
 	RemoteURL   string `gorm:"type:text;not null"`
+	Prompt      string `gorm:"type:text"`
 	Width       *int
 	Height      *int
 	CreatedAt   string `gorm:"size:32;not null;index"`
@@ -49,6 +50,12 @@ func (r *Repository) File(ctx context.Context, path string) (File, error) {
 
 func (r *Repository) SaveFile(ctx context.Context, item File) error {
 	return r.db.WithContext(ctx).Where("path = ?", item.Path).Assign(item).FirstOrCreate(&item).Error
+}
+
+// 存储位置变化时也要写入 false 和空 URL，避免 GORM 忽略零值。
+func (r *Repository) UpdateFileStorage(ctx context.Context, item File) error {
+	return r.db.WithContext(ctx).Model(&File{}).Where("path = ?", item.Path).
+		Select("Storage", "Local", "WebDAV", "RemoteURL").Updates(item).Error
 }
 
 func (r *Repository) DeleteFile(ctx context.Context, path string) error {

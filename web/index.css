@@ -249,12 +249,12 @@
 
 html, body {
   height: 100%;
+  background: var(--color-surface);
+  color: var(--color-text);
 }
 
 body {
   margin: 0;
-  background: var(--color-surface);
-  color: var(--color-text);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   line-height: var(--leading-normal);
@@ -516,8 +516,43 @@ ui-icon.icon-lg {
 .sidebar-foot {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  padding: 0 var(--space-1) 0 var(--space-3);
+  gap: var(--space-1);
+  padding: 0 var(--space-1) 0 var(--space-2);
+}
+
+.theme-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--space-1) / 2);
+  flex: none;
+  padding: var(--space-1);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-muted);
+}
+
+.theme-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--control-xs);
+  height: var(--control-xs);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease), color var(--motion-fast) var(--ease);
+}
+
+.theme-option:hover {
+  color: var(--color-text);
+}
+
+.theme-option.active {
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+  outline: var(--border) solid var(--color-border);
 }
 
 .main {
@@ -867,6 +902,14 @@ ui-date {
 
 ui-select.block {
   display: flex;
+  min-width: 0;
+}
+
+ui-select[multiple] > button, ui-select[multiple] > button > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 ui-select > button, ui-date > button {
@@ -907,6 +950,7 @@ ui-select > button:disabled, ui-date > button:disabled {
 }
 
 .dropdown-popover {
+  max-width: calc(100vw - 2 * var(--space-2));
   position: fixed;
   inset: auto;
   margin: 0;
@@ -916,6 +960,24 @@ ui-select > button:disabled, ui-date > button:disabled {
   border: 0;
   border-radius: var(--radius-md);
   background: var(--color-surface);
+  box-shadow: var(--shadow-popover);
+}
+
+/* 兼容不支持原生 Popover API 的浏览器（如 Safari < 17） */
+html.no-popover [popover] {
+  display: none;
+}
+
+html.no-popover [popover][data-popover-open] {
+  display: block;
+  position: fixed;
+  inset: auto;
+  z-index: 1000;
+  margin: 0;
+  color: var(--color-text);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-raised);
   box-shadow: var(--shadow-popover);
 }
 
@@ -942,6 +1004,29 @@ ui-select > button:disabled, ui-date > button:disabled {
 
 .dropdown-option[aria-selected="true"] {
   font-weight: var(--weight-medium);
+}
+
+.dropdown-option > ui-icon {
+  flex: none;
+}
+
+.dropdown-option-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dropdown-option-meta {
+  margin-left: auto;
+  flex: none;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
 }
 
 .dropdown-check {
@@ -1150,6 +1235,31 @@ ui-pager {
 }
 
 /* 弹窗不铺满屏幕：限制宽高，内容多时分 Tab，超出部分在弹窗内滚动 */
+/* 兼容 Safari < 17.4：daisyUI 将 .modal 打开态与 :popover-open 写在同一选择器列表，旧 WebKit 会整条丢弃 */
+dialog.modal::backdrop {
+  display: none;
+}
+
+.modal.modal-open,
+.modal[open] {
+  pointer-events: auto;
+  visibility: visible;
+  opacity: 1;
+  background-color: var(--color-overlay);
+}
+
+.modal.modal-open > .modal-box,
+.modal[open] > .modal-box {
+  opacity: 1;
+  translate: 0;
+  scale: 1;
+}
+
+:root:has(.modal.modal-open),
+:root:has(.modal[open]) {
+  --page-scroll-lock: ;
+}
+
 .modal-box {
   max-width: 560px;
   max-height: min(720px, calc(100dvh - 160px));
@@ -1296,6 +1406,37 @@ ui-pager {
   font-size: var(--text-xs);
 }
 
+.lightbox-prompt {
+  position: absolute;
+  left: 50%;
+  bottom: var(--space-4);
+  transform: translateX(-50%);
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  width: min(calc(var(--control-md) * 17), calc(100vw - var(--space-8)));
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--color-media-overlay);
+  color: var(--color-media-text);
+  backdrop-filter: blur(var(--space-2));
+}
+
+.lightbox-prompt-text {
+  flex: 1;
+  min-width: 0;
+  max-height: calc(var(--control-md) * 3);
+  overflow-y: auto;
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lightbox-prompt-copy {
+  flex: none;
+}
+
 /* ---------- Markdown 正文 ---------- */
 .markdown > * + * {
   margin-top: var(--space-3);
@@ -1404,7 +1545,88 @@ ui-icon.login-logo {
   width: 240px;
 }
 
-/* ---------- 号池 ---------- */
+/* ---------- 号池操作菜单与批量结果 ---------- */
+.account-action-menu {
+  min-width: calc(var(--space-12) * 4);
+  color: var(--color-text);
+}
+
+.account-action-item {
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.account-action-item:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.account-action-badge {
+  padding-inline: var(--space-2);
+  font-size: var(--text-xs);
+}
+
+.account-action-divider {
+  height: var(--border);
+  margin: var(--space-1) var(--space-2);
+  background: var(--color-border);
+}
+
+.account-action-danger {
+  color: var(--color-danger);
+}
+
+.account-action-danger:hover,
+.account-action-danger:focus-visible {
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.account-batch-list {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(var(--control-md) * 7);
+  overflow-y: auto;
+  border-radius: var(--radius-panel);
+  background: var(--color-surface-muted);
+}
+
+.account-batch-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+}
+
+.account-batch-item:not(:first-child) {
+  border-top: var(--border) solid var(--color-border);
+}
+
+.account-batch-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1;
+}
+
+/* ---------- 密钥订阅等级 ---------- */
+.plan-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  max-width: calc(var(--space-12) * 5);
+}
+
+.plan-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .option-card {
   display: flex;
   align-items: center;
@@ -1482,6 +1704,14 @@ ui-model {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+}
+
+.chat-side-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-1) 0 var(--space-2);
+  border-top: var(--border) solid var(--color-border);
 }
 
 .chat-item {
@@ -1623,6 +1853,20 @@ ui-model {
   max-height: 96px;
   border-radius: var(--radius-md);
   object-fit: contain;
+}
+
+.chat-image-fallback {
+  display: grid;
+  place-items: center;
+  gap: var(--space-1);
+  width: calc(var(--space-12) * 2);
+  height: calc(var(--space-12) * 2);
+  padding: var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  text-align: center;
 }
 
 .chat-zoom {
@@ -2112,6 +2356,32 @@ button.nav-item {
 
 .gallery-name .copyable {
   display: block;
+}
+
+.gallery-prompt {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  padding: 0 var(--space-1);
+  margin: 0 calc(var(--space-1) * -1);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-tight);
+  word-break: break-word;
+}
+
+.gallery-card-foot {
+  margin-top: auto;
+}
+
+.gallery-prompt-cell {
+  max-width: calc(var(--control-md) * 7);
+}
+
+.gallery-prompt-cell .copyable {
+  display: block;
+  min-width: 0;
 }
 
 .gallery-range {

@@ -6,14 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/repository"
@@ -23,16 +22,64 @@ import (
 const codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 
 type AccountService struct {
-	repo  *repository.Repository
-	proxy *ProxyService
+	repo           *repository.Repository
+	proxy          *ProxyService
+	backendBaseURL string
+	oauthBaseURL   string
+	schedulingMu   sync.RWMutex // 切换动态模式时，等静态额度的数据库写入完成后再迁移
+	planSyncAfter  atomic.Int64
+	locksMu        sync.Mutex
+	locks          map[string]*sync.Mutex
 }
 
 func NewAccountService(repo *repository.Repository, proxy *ProxyService) *AccountService {
-	return &AccountService{repo: repo, proxy: proxy}
+	return &AccountService{repo: repo, proxy: proxy, locks: map[string]*sync.Mutex{}}
+}
+
+// WithUpstreamBaseURLs 允许在测试中覆盖 ChatGPT 后端与 OAuth 刷新服务地址。
+func (s *AccountService) WithUpstreamBaseURLs(backendBaseURL string, oauthBaseURL string) *AccountService {
+	s.backendBaseURL = strings.TrimRight(strings.TrimSpace(backendBaseURL), "/")
+	s.oauthBaseURL = strings.TrimRight(strings.TrimSpace(oauthBaseURL), "/")
+	return s
+}
+
+func (s *AccountService) emailLock(email string) *sync.Mutex {
+	key := strings.ToLower(strings.TrimSpace(email))
+	s.locksMu.Lock()
+	defer s.locksMu.Unlock()
+	if s.locks == nil {
+		s.locks = map[string]*sync.Mutex{}
+	}
+	mu, ok := s.locks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.locks[key] = mu
+	}
+	return mu
 }
 
 func (s *AccountService) List(ctx context.Context, page int, pageSize int, query string, accountType string, status string) ([]repository.Account, int64, []string, error) {
+	if s.DynamicScheduling() {
+		return s.repo.AccountPageWithLimit(ctx, page, pageSize, query, accountType, status, s.DailyLimit(), time.Now().UTC())
+	}
 	return s.repo.AccountPage(ctx, page, pageSize, query, accountType, status)
+}
+
+var ErrInvalidAccountStatus = errors.New("账号状态无效")
+
+func validateAccountStatus(status any, dynamic bool) error {
+	switch status {
+	case "正常", "异常", "禁用":
+		return nil
+	case "限流":
+		if !dynamic {
+			return nil
+		}
+	}
+	if dynamic {
+		return fmt.Errorf("%w，动态模式仅支持正常、异常或禁用", ErrInvalidAccountStatus)
+	}
+	return fmt.Errorf("%w，静态模式仅支持正常、限流、异常或禁用", ErrInvalidAccountStatus)
 }
 
 func (s *AccountService) Add(ctx context.Context, items []repository.Account) (int, int, int, []map[string]string, error) {
@@ -54,6 +101,9 @@ func (s *AccountService) Add(ctx context.Context, items []repository.Account) (i
 		if item.Status == "" {
 			item.Status = "正常"
 		}
+		if err := validateAccountStatus(item.Status, s.DynamicScheduling()); err != nil {
+			return 0, 0, 0, nil, err
+		}
 		if item.Type == "" {
 			item.Type = "free"
 		}
@@ -63,7 +113,13 @@ func (s *AccountService) Add(ctx context.Context, items []repository.Account) (i
 	for _, item := range deduped {
 		items = append(items, item)
 	}
-	added, skipped, err := s.repo.SaveAccounts(ctx, items)
+	s.schedulingMu.RLock()
+	save := s.repo.SaveAccounts
+	if s.DynamicScheduling() {
+		save = s.repo.SaveDynamicAccounts
+	}
+	added, skipped, err := save(ctx, items)
+	s.schedulingMu.RUnlock()
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
@@ -80,16 +136,29 @@ func (s *AccountService) Delete(ctx context.Context, tokens []string) (int64, er
 }
 
 func (s *AccountService) Update(ctx context.Context, token string, values map[string]any) (repository.Account, error) {
+	s.schedulingMu.RLock()
+	defer s.schedulingMu.RUnlock()
+	if status, ok := values["status"]; ok {
+		if err := validateAccountStatus(status, s.DynamicScheduling()); err != nil {
+			return repository.Account{}, err
+		}
+	}
+	if quota, ok := values["quota"].(int); ok {
+		if quota < 0 {
+			return repository.Account{}, errors.New("额度不能为负数")
+		}
+		values["remaining"] = quota
+	}
 	return s.repo.UpdateAccount(ctx, tokenEmail(token), values)
 }
 
 func (s *AccountService) Summary(ctx context.Context) (map[string]int64, error) {
-	result, err := s.repo.AccountSummary(ctx)
-	if err != nil {
-		return nil, err
+	if s.DynamicScheduling() {
+		return s.repo.AccountSummaryWithLimit(ctx, s.DailyLimit(), time.Now().UTC())
 	}
-	return result, nil
+	return s.repo.AccountSummary(ctx)
 }
+
 func (s *AccountService) Account(ctx context.Context, token string) (repository.Account, error) {
 	return s.repo.AccountByEmail(ctx, tokenEmail(token))
 }
@@ -111,6 +180,9 @@ func (s *AccountService) TextTokenForModel(ctx context.Context, excluded map[str
 				types = append(types, accountType)
 			}
 		}
+		if len(types) == 0 {
+			return "", fmt.Errorf("model %q is not available to any active account", model)
+		}
 	}
 	emails := make([]string, 0, len(excluded))
 	for token := range excluded {
@@ -127,11 +199,31 @@ func (s *AccountService) TextTokenForModel(ctx context.Context, excluded map[str
 }
 
 func (s *AccountService) RefreshToken(ctx context.Context, token string, force bool) (string, error) {
-	item, err := s.repo.AccountByEmail(ctx, tokenEmail(token))
-	if err != nil {
-		return "", err
+	email := tokenEmail(token)
+	if email == "" {
+		return "", repository.ErrNotFound
 	}
-	return s.refreshToken(ctx, item, force)
+	failedToken := ""
+	if force {
+		failedToken = token
+	}
+	next, _, err := s.refreshTokenForEmail(ctx, email, failedToken, force, 24*time.Hour)
+	if next != "" {
+		return next, nil
+	}
+	return token, err
+}
+
+func (s *AccountService) RefreshTokenAfter401(ctx context.Context, lease repository.ImageLease) (string, bool, error) {
+	if lease.Email == "" {
+		return "", true, errors.New("账号缺少邮箱信息")
+	}
+	return s.refreshTokenForEmail(ctx, lease.Email, lease.AccessToken, true, 0)
+}
+
+// RefreshAfterUnauthorized 仅对确定的认证失败返回 true，调用方据此决定是否标记账号。
+func (s *AccountService) RefreshAfterUnauthorized(ctx context.Context, token string) (string, bool, error) {
+	return s.refreshTokenForEmail(ctx, tokenEmail(token), token, true, 0)
 }
 
 func (s *AccountService) RefreshQuota(ctx context.Context, token string) (repository.Account, error) {
@@ -156,6 +248,9 @@ func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans 
 				return "", err
 			}
 			if !available {
+				if err := s.checkImageAuthorization(ctx, repository.ImageSelectFilter{Routes: routes, Plans: plans}); err != nil {
+					return "", err
+				}
 				return "", fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted))
 			}
 			select {
@@ -167,7 +262,7 @@ func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans 
 		}
 		attempts++
 		attempted[*selected.Email] = true
-		account, err := s.remoteInfo(ctx, selected.AccessToken)
+		account, err := s.refreshAccountInfo(ctx, selected.AccessToken, false)
 		if err == nil && account.Status == "正常" && account.Quota > 0 && (account.IsCodex || slices.Contains(routes, "web")) && (len(plans) == 0 || slices.Contains(plans, account.Type)) {
 			return account.AccessToken, nil
 		}
@@ -185,7 +280,9 @@ func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans 
 func (s *AccountService) ReleaseImageToken(ctx context.Context, token string, success bool) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := s.repo.ReleaseImageAccount(ctx, tokenEmail(token), success, time.Now().UTC().Format(time.RFC3339)); err != nil {
+	s.schedulingMu.RLock()
+	defer s.schedulingMu.RUnlock()
+	if err := s.repo.ReleaseImageAccount(ctx, tokenEmail(token), success, time.Now().UTC().Format(time.RFC3339), !s.DynamicScheduling()); err != nil {
 		log.Printf("归还图片并发名额失败: %v", err)
 	}
 }
@@ -225,6 +322,9 @@ func (s *AccountService) RefreshAll(ctx context.Context) (int, []map[string]stri
 }
 
 func (s *AccountService) RefreshScheduled(ctx context.Context) error {
+	if s.DynamicScheduling() {
+		return s.refreshDynamicScheduled(ctx)
+	}
 	items, err := s.repo.Accounts(ctx)
 	if err != nil {
 		return err
@@ -234,7 +334,7 @@ func (s *AccountService) RefreshScheduled(ctx context.Context) error {
 	for _, item := range items {
 		if item.Status == "正常" || item.Status == "限流" {
 			checks = append(checks, item.AccessToken)
-			if tokenNeedsRefresh(item.AccessToken) && item.RefreshToken != "" {
+			if tokenExpiresWithin(item.AccessToken, 24*time.Hour) && item.RefreshToken != "" {
 				expiring[item.AccessToken] = true
 			}
 		}
@@ -263,111 +363,41 @@ func (s *AccountService) RefreshScheduled(ctx context.Context) error {
 }
 
 func (s *AccountService) refreshToken(ctx context.Context, item repository.Account, force bool) (string, error) {
-	current, err := s.repo.AccountByEmail(ctx, *item.Email)
-	if err != nil {
-		return item.AccessToken, nil
-	}
-	item = current
-	claims := tokenClaims(item.AccessToken)
-	expiry, _ := claims["exp"].(float64)
-	if item.RefreshToken == "" || !force && (expiry == 0 || time.Until(time.Unix(int64(expiry), 0)) > 24*time.Hour) {
-		return item.AccessToken, nil
-	}
-	clientID, _ := claims["client_id"].(string)
-	if clientID == "" {
-		s.recordRefreshError(ctx, item.AccessToken, "refresh token failed: missing client_id")
-		return item.AccessToken, nil
-	}
-	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {item.RefreshToken}, "client_id": {clientID}}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, openAIAuthBase+"/oauth/token", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", openAIUserAgent)
-	response, err := s.proxy.Client(item.Proxy, false, false).Do(req)
-	if err != nil {
-		s.recordRefreshError(ctx, item.AccessToken, err.Error())
-		return item.AccessToken, nil
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		s.recordRefreshError(ctx, item.AccessToken, err.Error())
-		return item.AccessToken, nil
-	}
-	result := map[string]any{}
-	json.Unmarshal(body, &result)
-	newToken, _ := result["access_token"].(string)
-	if response.StatusCode != http.StatusOK || newToken == "" {
-		detail, _ := result["error_description"].(string)
-		if detail == "" {
-			detail, _ = result["error"].(string)
-		}
-		if detail == "" {
-			detail, _ = result["message"].(string)
-		}
-		if detail == "" {
-			detail = string(body)
-		}
-		if len(detail) > 300 {
-			detail = detail[:300]
-		}
-		s.recordRefreshError(ctx, item.AccessToken, fmt.Sprintf("oauth_refresh_http_%d: %s", response.StatusCode, detail))
-		return item.AccessToken, nil
-	}
-	updated := item
-	updated.AccessToken = newToken
-	if value, _ := result["refresh_token"].(string); value != "" {
-		updated.RefreshToken = value
-	}
-	if value, _ := result["id_token"].(string); value != "" {
-		updated.IDToken = value
-	}
-	updated.LastRefreshAt = stringPointer(time.Now().UTC().Format(time.RFC3339))
-	updated.LastError = nil
-	if _, err := s.repo.ReplaceAccountToken(ctx, *item.Email, updated); err != nil {
-		s.recordRefreshError(ctx, item.AccessToken, err.Error())
-		return item.AccessToken, err
-	}
-	return newToken, nil
+	return s.RefreshToken(ctx, item.AccessToken, force)
 }
 
 func (s *AccountService) remoteInfo(ctx context.Context, token string) (repository.Account, error) {
-	email := tokenEmail(token)
-	item, err := s.repo.AccountByEmail(ctx, email)
+	return s.refreshAccountInfo(ctx, token, s.DynamicScheduling())
+}
+
+func (s *AccountService) refreshAccountInfo(ctx context.Context, token string, dynamic bool) (repository.Account, error) {
+	var remaining int
+	var resetAfter string
+	var client *chatgpt.OpenAIBackendAPI
+	item, err := s.withAccountBackend(ctx, token, func(active *chatgpt.OpenAIBackendAPI) error {
+		client = active
+		var err error
+		remaining, resetAfter, err = client.QuotaInfo(ctx)
+		return err
+	})
 	if err != nil {
 		return repository.Account{}, err
 	}
-	active, _ := s.refreshToken(ctx, item, false)
-	item, err = s.repo.AccountByEmail(ctx, email)
-	if err != nil {
-		return repository.Account{}, err
-	}
-	remaining, resetAfter, err := chatgpt.NewOpenAIBackendAPI(active, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
-	if err != nil && invalidTokenError(err) {
-		refreshed, _ := s.refreshToken(ctx, item, true)
-		if refreshed != active {
-			item, err = s.repo.AccountByEmail(ctx, email)
-			if err != nil {
-				return repository.Account{}, err
-			}
-			remaining, resetAfter, err = chatgpt.NewOpenAIBackendAPI(refreshed, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
-			active = refreshed
+	if dynamic {
+		planType, accountID, planErr := client.AccountPlan(ctx)
+		if planErr != nil {
+			planErr = fmt.Errorf("套餐查询失败，%w", planErr)
 		}
+		updated, saveErr := s.repo.RecordAccountHealthCheck(ctx, item.ID, planType, accountID, remaining, resetAfter, planErr)
+		return updated, errors.Join(planErr, saveErr)
 	}
-	if err != nil {
-		if invalidTokenError(err) {
-			s.recordRefreshError(ctx, active, err.Error())
-			s.RemoveInvalid(ctx, active)
-		}
-		return repository.Account{}, err
+	// 只在落库时加锁。等待上游响应期间可能已经切换到动态模式。
+	s.schedulingMu.RLock()
+	defer s.schedulingMu.RUnlock()
+	if s.DynamicScheduling() {
+		return s.repo.RecordAccountHealthCheck(ctx, item.ID, "", "", remaining, resetAfter, nil)
 	}
-	item.Quota, item.Remaining, item.ResetAfter = remaining, remaining, stringPointer(resetAfter)
-	if remaining == 0 {
-		item.Status = "限流"
-	} else {
-		item.Status = "正常"
-	}
-	item.LastError = nil
-	return s.repo.UpdateAccount(ctx, email, map[string]any{"quota": item.Quota, "remaining": item.Remaining, "reset_after": item.ResetAfter, "status": item.Status, "last_error": nil})
+	return s.repo.RecordStaticQuota(ctx, item.ID, remaining, resetAfter)
 }
 
 func itemTokens(items []repository.Account) []string {
@@ -408,11 +438,25 @@ func (s *AccountService) recordRefreshError(ctx context.Context, token string, m
 }
 
 func (s *AccountService) RemoveInvalid(ctx context.Context, token string) {
-	if s.proxy.config.Snapshot().Account.AutoRemoveInvalid {
-		s.Delete(ctx, []string{token})
+	email := tokenEmail(token)
+	if email == "" {
 		return
 	}
-	s.repo.UpdateAccount(ctx, tokenEmail(token), map[string]any{"status": "异常", "quota": 0})
+	item, err := s.repo.AccountByEmail(ctx, email)
+	if err != nil {
+		return
+	}
+	s.MarkInvalidIfTokenMatches(ctx, item.ID, token, "")
+}
+
+// MarkInvalidIfTokenMatches 仅当数据库中该账号仍持有失效的 failedToken 时才执行删除/标异常，
+// 防止并发旧 401 响应破坏刚刚刷新或重新导入的新凭据。
+func (s *AccountService) MarkInvalidIfTokenMatches(ctx context.Context, id int64, failedToken string, reason string) {
+	if s.proxy.config.Snapshot().Account.AutoRemoveInvalid {
+		_ = s.repo.DeleteAccountIfTokenMatches(ctx, id, failedToken)
+		return
+	}
+	_, _ = s.repo.MarkAccountAbnormalIfTokenMatches(ctx, id, failedToken, reason)
 }
 
 func invalidTokenError(err error) bool {
@@ -423,9 +467,9 @@ func invalidTokenError(err error) bool {
 	return errors.Is(err, chatgpt.ErrTokenInvalidated) || errors.As(err, &upstreamError) && upstreamError.StatusCode == http.StatusUnauthorized
 }
 
-func tokenNeedsRefresh(token string) bool {
+func tokenExpiresWithin(token string, window time.Duration) bool {
 	expiry, _ := tokenClaims(token)["exp"].(float64)
-	return expiry > 0 && time.Until(time.Unix(int64(expiry), 0)) <= 24*time.Hour
+	return expiry > 0 && time.Until(time.Unix(int64(expiry), 0)) <= window
 }
 
 func refreshKeepaliveAnchor(item repository.Account) time.Time {
@@ -516,6 +560,10 @@ func mergeImportedAccount(current repository.Account, incoming repository.Accoun
 }
 
 func applyTokenClaims(item *repository.Account) error {
+	return applyTokenClaimsWithDefaultPlan(item, "free")
+}
+
+func applyTokenClaimsWithDefaultPlan(item *repository.Account, fallback string) error {
 	parts := strings.Split(item.AccessToken, ".")
 	if len(parts) != 3 {
 		return errors.New("access_token 声明格式不正确")
@@ -534,10 +582,11 @@ func applyTokenClaims(item *repository.Account) error {
 		return errors.New("access_token 缺少账号声明")
 	}
 	plan, _ := auth["chatgpt_plan_type"].(string)
+	plan = strings.ToLower(strings.TrimSpace(plan))
 	if plan == "" {
-		plan = "free"
+		plan = defaultString(fallback, "free")
 	}
-	item.Type = strings.ToLower(plan)
+	item.Type = plan
 	if auth != nil {
 		if value, ok := auth["chatgpt_user_id"].(string); ok {
 			item.UserID = &value
@@ -551,7 +600,7 @@ func applyTokenClaims(item *repository.Account) error {
 			item.Email = &value
 		}
 	}
-	if item.Email == nil {
+	if item.Email == nil || strings.TrimSpace(*item.Email) == "" {
 		return errors.New("access_token 缺少邮箱声明")
 	}
 	return nil

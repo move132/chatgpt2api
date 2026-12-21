@@ -56,9 +56,13 @@ func (s *ImageService) lockFiles(ctx context.Context) error {
 
 func (s *ImageService) unlockFiles() { <-s.fileLock }
 
-func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (StoredImage, error) {
+func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, prompts ...string) (StoredImage, error) {
 	if err := ctx.Err(); err != nil {
 		return StoredImage{}, err
+	}
+	prompt := ""
+	if len(prompts) != 0 {
+		prompt = strings.TrimSpace(prompts[0])
 	}
 	digest := md5.Sum(data)
 	now := time.Now()
@@ -96,7 +100,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 	if local && webdav {
 		storage = "both"
 	}
-	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Width: width, Height: height, CreatedAt: now.UTC().Format(time.RFC3339)}
+	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Prompt: prompt, Width: width, Height: height, CreatedAt: now.UTC().Format(time.RFC3339)}
 	if err := s.lockFiles(ctx); err != nil {
 		return StoredImage{}, err
 	}
@@ -106,7 +110,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 	}
 	public := settings.PublicBaseURL
 	if public == "" {
-		public = baseURL + "/images"
+		public = strings.TrimRight(baseURL, "/") + "/images"
 	}
 	return StoredImage{Rel: rel, URL: strings.TrimSuffix(public, "/") + "/" + rel, Storage: storage, Size: int64(len(data)), Width: width, Height: height}, nil
 }
@@ -221,7 +225,7 @@ func (s *ImageService) List(ctx context.Context, baseURL string, query string, s
 		}
 		if item.Local != hasLocal || item.Storage != storage {
 			item.Local, item.Storage = hasLocal, storage
-			if err := s.repo.SaveFile(ctx, item); err != nil {
+			if err := s.repo.UpdateFileStorage(ctx, item); err != nil {
 				return nil, err
 			}
 		}
@@ -241,20 +245,29 @@ func (s *ImageService) List(ctx context.Context, baseURL string, query string, s
 		apiBase = baseURL
 	}
 	public := cfg.Image.Storage.PublicBaseURL
+	needle := strings.ToLower(strings.TrimSpace(query))
 	for _, item := range items {
-		if query != "" && !strings.Contains(item.Name, query) || startDate != "" && item.Date < startDate || endDate != "" && item.Date > endDate {
+		if startDate != "" && item.Date < startDate || endDate != "" && item.Date > endDate {
+			continue
+		}
+		if needle != "" && !strings.Contains(strings.ToLower(item.Name), needle) && !strings.Contains(strings.ToLower(item.Prompt), needle) {
 			continue
 		}
 		imageURL := strings.TrimSuffix(apiBase, "/") + "/images/" + item.Path
 		if public != "" {
 			imageURL = strings.TrimSuffix(public, "/") + "/" + item.Path
 		}
-		result = append(result, map[string]any{"rel": item.Path, "path": item.Path, "kind": item.Kind, "name": item.Name, "date": item.Date, "size": item.Size, "content_type": item.ContentType, "storage": item.Storage, "local": item.Local, "webdav": item.WebDAV, "remote_url": item.RemoteURL, "width": item.Width, "height": item.Height, "created_at": item.CreatedAt, "url": imageURL, "thumbnail_url": strings.TrimSuffix(apiBase, "/") + "/image-thumbnails/" + item.Path})
+		result = append(result, map[string]any{"rel": item.Path, "path": item.Path, "kind": item.Kind, "name": item.Name, "date": item.Date, "size": item.Size, "content_type": item.ContentType, "storage": item.Storage, "local": item.Local, "webdav": item.WebDAV, "remote_url": item.RemoteURL, "prompt": item.Prompt, "width": item.Width, "height": item.Height, "created_at": item.CreatedAt, "url": imageURL, "thumbnail_url": strings.TrimSuffix(apiBase, "/") + "/image-thumbnails/" + item.Path})
 	}
 	return result, nil
 }
 
 func (s *ImageService) Delete(ctx context.Context, rel string) (bool, error) {
+	return s.deleteImage(ctx, rel, time.Time{})
+}
+
+// 非零 cutoff 仅清理过期的 WebDAV 副本。本地文件已按自身修改时间独立清理。
+func (s *ImageService) deleteImage(ctx context.Context, rel string, cutoff time.Time) (bool, error) {
 	path, err := s.path(rel)
 	if err != nil {
 		return false, err
@@ -263,14 +276,44 @@ func (s *ImageService) Delete(ctx context.Context, rel string) (bool, error) {
 		return false, err
 	}
 	defer s.unlockFiles()
-	removed := os.Remove(path) == nil
 	item, err := s.repo.File(ctx, rel)
-	if err == nil && item.WebDAV {
-		settings := s.config.Snapshot().Image.Storage
-		if err := webdavClient(ctx, settings).Remove(filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel))); err == nil {
-			removed = true
-		} else if !removed {
-			return false, err
+	if err != nil && !errors.Is(err, repository.ErrNotFound) {
+		return false, err
+	}
+	removed := false
+	if cutoff.IsZero() {
+		removed = os.Remove(path) == nil
+	} else if !item.WebDAV || !imageCreatedBefore(item, cutoff) {
+		return false, nil
+	}
+	if item.WebDAV {
+		settings := s.config.Snapshot().Image
+		keepLocal := false
+		remote := filepath.ToSlash(filepath.Join(settings.Storage.WebDAVRootPath, rel))
+		if !cutoff.IsZero() {
+			// 在等锁期间配置或索引可能已改变，删除前再次确认。
+			if !settings.CleanupWebDAV || settings.RetentionDays <= 0 || settings.Storage.WebDAVURL == "" ||
+				!imageCreatedBefore(item, time.Now().AddDate(0, 0, -settings.RetentionDays)) {
+				return false, nil
+			}
+			// 更换服务器或根目录后，旧索引不能用于删除新位置的同名文件。
+			if item.RemoteURL != "" && item.RemoteURL != strings.TrimSuffix(settings.Storage.WebDAVURL, "/")+"/"+remote {
+				return false, nil
+			}
+			if _, err := os.Stat(path); err == nil {
+				keepLocal = true
+			} else if !os.IsNotExist(err) {
+				return false, err
+			}
+		}
+		if err := webdavClient(ctx, settings.Storage).Remove(remote); err != nil {
+			// 本地文件已删除时也保留远程索引，供后续重试。
+			return removed, err
+		}
+		removed = true
+		if keepLocal {
+			item.Local, item.WebDAV, item.Storage, item.RemoteURL = true, false, "local", ""
+			return true, s.repo.UpdateFileStorage(ctx, item)
 		}
 	}
 	if err := s.repo.DeleteFile(ctx, rel); err != nil {
@@ -370,7 +413,7 @@ func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
 		current := item
 		item = localFile(file.rel, file.path, file.info)
 		if exists {
-			item.ID, item.ContentType, item.CreatedAt = current.ID, current.ContentType, current.CreatedAt
+			item.ID, item.ContentType, item.CreatedAt, item.Prompt = current.ID, current.ContentType, current.CreatedAt, current.Prompt
 		}
 		remote := filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, file.rel))
 		if err := client.MkdirAll(filepath.Dir(remote), 0755); err != nil {
@@ -494,16 +537,30 @@ func (s *ImageService) Cleanup(ctx context.Context, targetMB int64, dryRun bool)
 	}
 	return map[string]any{"removed": removed, "freed_mb": freed / 1024 / 1024, "target_free_mb": targetMB, "current_free_mb": free + freed/1024/1024, "done": free+freed/1024/1024 >= targetMB, "dry_run": dryRun}, nil
 }
+
 func (s *ImageService) CleanupExpired(ctx context.Context) error {
+	if s.config == nil {
+		return nil
+	}
+	settings := s.config.Snapshot().Image
+	if settings.RetentionDays <= 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(s.root, 0755); err != nil {
 		return err
 	}
-	cutoffTime := time.Now().Add(-time.Duration(s.config.Snapshot().Image.RetentionDays) * 24 * time.Hour)
+	cutoffTime := time.Now().Add(-time.Duration(settings.RetentionDays) * 24 * time.Hour)
 	err := filepath.Walk(s.root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if err == nil && !info.IsDir() && info.ModTime().Before(cutoffTime) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !info.IsDir() && info.ModTime().Before(cutoffTime) {
 			return os.Remove(path)
 		}
 		return nil
@@ -523,7 +580,34 @@ func (s *ImageService) CleanupExpired(ctx context.Context) error {
 		})
 		s.cleanupEmptyDirs()
 	}
-	return err
+	if err != nil || !settings.CleanupWebDAV || s.repo == nil {
+		return err
+	}
+	items, err := s.repo.Files(ctx, "image")
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		if !item.WebDAV || !isImagePath(item.Path) || !imageCreatedBefore(item, cutoffTime) {
+			continue
+		}
+		if _, err := s.deleteImage(ctx, item.Path, cutoffTime); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func imageCreatedBefore(item repository.File, cutoff time.Time) bool {
+	created := fileTime(item.CreatedAt)
+	if created.IsZero() {
+		created, _ = time.ParseInLocation("2006-01-02", item.Date, time.Local)
+	}
+	return !created.IsZero() && created.Before(cutoff)
 }
 
 func (s *ImageService) path(rel string) (string, error) {

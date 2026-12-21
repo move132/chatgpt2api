@@ -118,7 +118,7 @@ func (u *OpenAIBackendAPI) QuotaInfo(ctx context.Context) (int, string, error) {
 	var result struct {
 		Limits []struct {
 			Feature    string `json:"feature_name"`
-			Remaining  int    `json:"remaining"`
+			Remaining  *int   `json:"remaining"`
 			ResetAfter string `json:"reset_after"`
 		} `json:"limits_progress"`
 	}
@@ -126,11 +126,11 @@ func (u *OpenAIBackendAPI) QuotaInfo(ctx context.Context) (int, string, error) {
 		return 0, "", err
 	}
 	for _, limit := range result.Limits {
-		if limit.Feature == "image_gen" {
-			return limit.Remaining, limit.ResetAfter, nil
+		if limit.Feature == "image_gen" && limit.Remaining != nil && *limit.Remaining >= 0 {
+			return *limit.Remaining, limit.ResetAfter, nil
 		}
 	}
-	return 0, "", nil
+	return 0, "", errors.New("上游未返回有效图片额度")
 }
 
 func (u *OpenAIBackendAPI) StartConversation(ctx context.Context, messages []map[string]any, model string, effort string, hints []string, search bool, delta func(string) error, createdCallbacks ...func(string) error) (string, error) {
@@ -174,11 +174,9 @@ func (u *OpenAIBackendAPI) ResolveImageIDs(ctx context.Context, stream ImageStre
 	if strings.TrimSpace(stream.ConversationID) == "" {
 		return nil, newUpstreamImageError(firstNonEmpty(streamText, "ChatGPT 未返回有效会话 ID"), false)
 	}
-	detail, err := u.Conversation(ctx, stream.ConversationID)
-	if err != nil {
-		return nil, err
-	}
-	ids, pending, err := inspectImageConversationState(detail, stream.ToolInvoked)
+	// 会话落盘可能晚于多次轮询，后续查询也要保留流里已启动图片工具的证据。
+	stream.ToolInvoked = stream.ToolInvoked || IsToolCallParamsJSON(streamText)
+	ids, pending, err := u.inspectImageStream(ctx, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +192,7 @@ func (u *OpenAIBackendAPI) ResolveImageIDs(ctx context.Context, stream ImageStre
 	if onPollStart != nil {
 		onPollStart()
 	}
-	return u.PollImages(ctx, stream.ConversationID)
+	return u.pollImageStream(ctx, stream)
 }
 
 // startConversation posts a new turn. Pass requireText=false for flows that only
@@ -352,24 +350,30 @@ func (u *OpenAIBackendAPI) DeleteConversation(ctx context.Context, id string) er
 }
 
 func (u *OpenAIBackendAPI) PollImages(ctx context.Context, conversationID string) ([]string, error) {
-	if strings.TrimSpace(conversationID) == "" {
-		return nil, newUpstreamImageError("ChatGPT 未返回有效会话 ID", false)
-	}
+	return u.pollImageStream(ctx, ImageStreamResult{ConversationID: conversationID})
+}
+
+func (u *OpenAIBackendAPI) pollImageStream(ctx context.Context, stream ImageStreamResult) ([]string, error) {
 	initialWait := time.Duration(u.options.ImagePollInitialWait * float64(time.Second))
-	if err := sleepWithContext(ctx, initialWait); err != nil {
-		return nil, err
-	}
-	return u.PollImagesFor(ctx, conversationID, time.Duration(u.options.ImagePollTimeoutSeconds*float64(time.Second)))
+	timeout := time.Duration(u.options.ImagePollTimeoutSeconds * float64(time.Second))
+	return u.pollImagesFor(ctx, stream, initialWait, timeout)
 }
 
 func (u *OpenAIBackendAPI) PollImagesFor(ctx context.Context, conversationID string, timeout time.Duration) ([]string, error) {
-	if strings.TrimSpace(conversationID) == "" {
+	return u.pollImagesFor(ctx, ImageStreamResult{ConversationID: conversationID}, 0, timeout)
+}
+
+func (u *OpenAIBackendAPI) pollImagesFor(ctx context.Context, stream ImageStreamResult, initialWait, timeout time.Duration) ([]string, error) {
+	if strings.TrimSpace(stream.ConversationID) == "" {
 		return nil, newUpstreamImageError("ChatGPT 未返回有效会话 ID", false)
+	}
+	if err := sleepWithContext(ctx, initialWait); err != nil {
+		return nil, err
 	}
 	deadline := time.Now().Add(timeout)
 	interval := time.Duration(u.options.ImagePollIntervalSeconds * float64(time.Second))
 	for {
-		ids, pending, err := u.InspectImageConversation(ctx, conversationID)
+		ids, pending, err := u.inspectImageStream(ctx, stream)
 		if err != nil {
 			return nil, err
 		}
@@ -399,11 +403,15 @@ func (u *OpenAIBackendAPI) InspectImageConversation(ctx context.Context, convers
 	if strings.TrimSpace(conversationID) == "" {
 		return nil, false, newUpstreamImageError("ChatGPT 未返回有效会话 ID", false)
 	}
-	detail, err := u.Conversation(ctx, conversationID)
+	return u.inspectImageStream(ctx, ImageStreamResult{ConversationID: conversationID})
+}
+
+func (u *OpenAIBackendAPI) inspectImageStream(ctx context.Context, stream ImageStreamResult) ([]string, bool, error) {
+	detail, err := u.Conversation(ctx, stream.ConversationID)
 	if err != nil {
 		return nil, false, err
 	}
-	return inspectImageConversation(detail)
+	return inspectImageConversationState(detail, stream.ToolInvoked)
 }
 
 // ImageIDs 读取会话一次，返回其中已生成的图片 ID。
@@ -972,7 +980,7 @@ func inspectImageConversationState(detail map[string]any, expectToolPersisted bo
 				waitingTool = true
 			}
 			if (channel == "" || channel == "final") && metadata["is_visually_hidden_from_conversation"] != true && (recipient == "" || recipient == "all") {
-				if text != "" && isToolCallParamsJSON(text) {
+				if text != "" && IsToolCallParamsJSON(text) {
 					pendingAsync = true
 				} else if text != "" {
 					lastFinalText = text
@@ -985,7 +993,7 @@ func inspectImageConversationState(detail map[string]any, expectToolPersisted bo
 			waitingTool = false
 			isImgTool := authorName == "image_gen" || strings.HasPrefix(authorName, "t2uay3k")
 			if isImgTool && !asyncFlag && status != "in_progress" {
-				if text != "" && !isToolCallParamsJSON(text) {
+				if text != "" && !IsToolCallParamsJSON(text) {
 					pendingAsync = false
 					lastToolText = text
 					hasFinishedSyncTool = true

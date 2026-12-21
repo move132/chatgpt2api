@@ -79,6 +79,9 @@ type ImageSettings struct {
 	PollInitialWaitSeconds float64      `yaml:"poll_initial_wait_secs" json:"poll_initial_wait_secs"`
 	AccountConcurrency     int          `yaml:"account_concurrency" json:"account_concurrency"`
 	AccountRetries         int          `yaml:"account_retries" json:"account_retries"`
+	SchedulingMode         string       `yaml:"scheduling_mode" json:"scheduling_mode"`
+	AccountDailyLimit      int          `yaml:"account_daily_limit" json:"account_daily_limit"`
+	CleanupWebDAV          bool         `yaml:"cleanup_webdav" json:"cleanup_webdav"`
 	CodexModel             string       `yaml:"codex_model" json:"codex_model"`
 	CodexImageModel        string       `yaml:"codex_image_model" json:"codex_image_model"`
 	MinFreeMB              int          `yaml:"min_free_mb" json:"min_free_mb"`
@@ -181,6 +184,19 @@ func decodeSettings(data []byte) (*Config, error) {
 	}
 	if cfg.ImageModelName == "" {
 		cfg.ImageModelName = defaultImageModelName
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Image.SchedulingMode)) {
+	case "", "static":
+		cfg.Image.SchedulingMode = "static"
+	case "dynamic":
+		cfg.Image.SchedulingMode = "dynamic"
+	default:
+		return nil, errors.New("图片调度模式只支持 static 或 dynamic")
+	}
+	// yaml 解码为 int 时会截掉小数，避免 0.5 之类的值意外变成“不限制”。
+	image, _ := cfg.raw["image"].(map[string]any)
+	if value, ok := image["account_daily_limit"].(float64); cfg.Image.AccountDailyLimit < 0 || (ok && value != float64(cfg.Image.AccountDailyLimit)) {
+		return nil, errors.New("单账号每日生图软上限应为非负整数")
 	}
 	cfg.Telegram = resolveTelegramSettings(cfg.Telegram, cfg.raw)
 	cfg.prepareSensitiveWords()
@@ -410,7 +426,7 @@ func (c *Config) patchedSettings(values map[string]any) map[string]any {
 	raw := section(c.raw)
 	image, account := section(raw["image"]), section(raw["account"])
 	raw["image"], raw["account"] = image, account
-	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
+	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_scheduling_mode": "scheduling_mode", "image_account_daily_limit": "account_daily_limit", "image_cleanup_webdav": "cleanup_webdav", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
 	accountFields := map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "remove_conversation_after_result": "remove_conversation_after_result"}
 	telegramChanged := false
 	for key, value := range values {
@@ -501,6 +517,9 @@ func (c *Config) publicLocked() map[string]any {
 	result["image_poll_initial_wait_secs"] = c.Image.PollInitialWaitSeconds
 	result["image_account_concurrency"] = c.Image.AccountConcurrency
 	result["image_account_retries"] = c.Image.AccountRetries
+	result["image_scheduling_mode"] = c.Image.SchedulingMode
+	result["image_account_daily_limit"] = c.Image.AccountDailyLimit
+	result["image_cleanup_webdav"] = c.Image.CleanupWebDAV
 	result["image_codex_model"] = c.Image.CodexModel
 	result["image_codex_image_model"] = c.Image.CodexImageModel
 	result["image_min_free_mb"] = c.Image.MinFreeMB

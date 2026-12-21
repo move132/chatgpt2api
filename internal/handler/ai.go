@@ -17,18 +17,24 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/protocol"
 	"github.com/basketikun/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
 type AIHandler struct {
-	service *service.AIService
-	logs    *service.LogService
+	service  *service.AIService
+	logs     *service.LogService
+	resolver *localImageResolver
 }
 
 func NewAIHandler(ai *service.AIService, logs *service.LogService) *AIHandler {
 	return &AIHandler{service: ai, logs: logs}
+}
+func (h *AIHandler) WithUploads(uploads *service.UploadService, images *service.ImageService, cfg *config.Config) *AIHandler {
+	h.resolver = newLocalImageResolver(uploads, images, cfg)
+	return h
 }
 func (h *AIHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/images/generations", h.images)
@@ -64,7 +70,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("messages or prompt is required"))
 		return
 	}
-	if err := decodeMessageImages(c.Request.Context(), messages); err != nil {
+	if err := decodeMessageImages(c, messages, h.resolver); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
@@ -181,7 +187,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 		logImageJSONRequest(c, body)
 	}
 	rawMessages := protocol.MessagesFromInput(body["input"], body["instructions"])
-	if err := decodeMessageImages(c.Request.Context(), rawMessages); err != nil {
+	if err := decodeMessageImages(c, rawMessages, h.resolver); err != nil {
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		writeError(c, http.StatusBadRequest, err)
 		return
@@ -354,7 +360,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 		return
 	}
 	messages := protocol.AnthropicMessages(body["messages"], body["system"])
-	if err := decodeMessageImages(c.Request.Context(), messages); err != nil {
+	if err := decodeMessageImages(c, messages, h.resolver); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
@@ -435,7 +441,7 @@ func (h *AIHandler) images(c *gin.Context) {
 		summary = "图生图"
 	}
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, "", summary, "", time.Now())
-	request, err := parseImageRequest(c)
+	request, err := parseImageRequestWithResolver(c, h.resolver)
 	if err != nil {
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		writeError(c, http.StatusBadRequest, err)
@@ -473,6 +479,9 @@ func (h *AIHandler) images(c *gin.Context) {
 }
 
 func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
+	return parseImageRequestWithResolver(c, nil)
+}
+func parseImageRequestWithResolver(c *gin.Context, resolver *localImageResolver) (service.ImageRequest, error) {
 	result := service.ImageRequest{Count: 1, Quality: "auto", ResponseFormat: "b64_json", BaseURL: requestBaseURL(c)}
 	if strings.HasPrefix(c.GetHeader("Content-Type"), "multipart/form-data") {
 		if err := c.Request.ParseMultipartForm(0); err != nil {
@@ -531,7 +540,7 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 			}
 			for _, value := range c.Request.MultipartForm.Value[key] {
 				for _, reference := range imageReferences(value) {
-					image, err := decodeImage(c.Request.Context(), reference)
+					image, err := decodeImageForContext(c, reference, resolver)
 					if err != nil {
 						return result, err
 					}
@@ -564,7 +573,7 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 			}
 			for _, value := range c.Request.MultipartForm.Value[key] {
 				for _, reference := range imageReferences(value) {
-					image, err := decodeImage(c.Request.Context(), reference)
+					image, err := decodeImageForContext(c, reference, resolver)
 					if err != nil {
 						return result, err
 					}
@@ -610,7 +619,7 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 	result.Stream, _ = body["stream"].(bool)
 	for _, key := range []string{"images", "image", "image_url"} {
 		for _, reference := range imageReferences(body[key]) {
-			image, err := decodeImage(c.Request.Context(), reference)
+			image, err := decodeImageForContext(c, reference, resolver)
 			if err != nil {
 				return result, err
 			}
@@ -618,7 +627,7 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 		}
 	}
 	for _, reference := range imageReferences(body["mask"]) {
-		image, err := decodeImage(c.Request.Context(), reference)
+		image, err := decodeImageForContext(c, reference, resolver)
 		if err != nil {
 			return result, err
 		}
@@ -828,13 +837,56 @@ func imageReferences(value any) []imageReference {
 	return nil
 }
 
-// 图片地址只允许访问公网，拨号时校验解析后的真实地址，重定向和域名解析到内网同样会被拒绝
-var imageFetchClient = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: 10 * time.Second, Control: func(network string, address string, conn syscall.RawConn) error {
-	host, _, _ := net.SplitHostPort(address)
-	ip, _ := netip.ParseAddr(host)
+var errImageURLNotPublic = errors.New("image_url must point to a public address")
+
+// 非公网路由的 IANA 特殊用途地址段，补充 Go 标准库 IsGlobalUnicast/IsPrivate 未覆盖的保留网段（如 RFC 6598 CGNAT）
+var nonPublicIPPrefixes = []netip.Prefix{
+	// IPv4
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("255.255.255.255/32"),
+	// IPv6
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001:2::/48"),
+	netip.MustParsePrefix("2001:10::/28"),
+	netip.MustParsePrefix("2001:20::/28"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("::ffff:0:0:0/96"),
+}
+
+func isPublicIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
 	ip = ip.Unmap()
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
-		return errors.New("image_url must point to a public address")
+		return false
+	}
+	for _, prefix := range nonPublicIPPrefixes {
+		if prefix.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// 图片地址只允许访问公网，拨号时校验解析后的真实地址，重定向和域名解析到内网同样会被拒绝
+var imageFetchClient = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: 10 * time.Second, Control: func(network string, address string, conn syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return errImageURLNotPublic
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !isPublicIP(ip) {
+		return errImageURLNotPublic
 	}
 	return nil
 }}).DialContext, TLSHandshakeTimeout: 10 * time.Second}}
@@ -974,7 +1026,7 @@ func openAIToolCalls(calls []protocol.ToolCall) []gin.H {
 	}
 	return result
 }
-func decodeMessageImages(ctx context.Context, messages []map[string]any) error {
+func decodeMessageImages(c *gin.Context, messages []map[string]any, resolver *localImageResolver) error {
 	for _, message := range messages {
 		parts, ok := message["content"].([]any)
 		if !ok {
@@ -1008,7 +1060,7 @@ func decodeMessageImages(ctx context.Context, messages []map[string]any) error {
 				continue
 			}
 			name, _ := part["name"].(string)
-			image, err := decodeImage(ctx, imageReference{Value: value, Name: name, MIME: mimeType})
+			image, err := decodeImageForContext(c, imageReference{Value: value, Name: name, MIME: mimeType}, resolver)
 			if err != nil {
 				return err
 			}
@@ -1138,6 +1190,7 @@ func (h *AIHandler) rejectOnTextReview(c *gin.Context, messages []map[string]any
 
 func writeImageError(c *gin.Context, err error) {
 	status, errorType, code, param := http.StatusBadGateway, "server_error", "upstream_error", any(nil)
+	retryAfter := 0
 	var imageErr *service.ImageError
 	if errors.As(err, &imageErr) {
 		if imageErr.Status != 0 {
@@ -1150,13 +1203,23 @@ func writeImageError(c *gin.Context, err error) {
 			code = imageErr.Code
 		}
 		param = imageErr.Param
+		retryAfter = imageErr.RetryAfter
+	}
+	if retryAfter > 0 {
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
 	}
 	message := err.Error()
 	lower := strings.ToLower(message)
 	if code == "upstream_prepare_rejected" {
 		message = "The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later."
 	} else if strings.Contains(lower, "backend-api/") || strings.Contains(lower, "status=") || strings.Contains(lower, "body=") || strings.Contains(lower, "chatgpt.com") || strings.Contains(lower, "upstreamhttperror") {
-		message = "The image generation request failed. Please try again later."
+		if code == "insufficient_quota" {
+			message = "no available image quota"
+		} else if code == "rate_limit_exceeded" {
+			message = "The upstream image service is rate limited. Please retry later."
+		} else {
+			message = "The image generation request failed. Please try again later."
+		}
 	}
 	c.JSON(status, gin.H{"error": gin.H{"message": message, "type": errorType, "param": param, "code": code}})
 }

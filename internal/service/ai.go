@@ -24,6 +24,7 @@ import (
 
 	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/protocol"
+	"github.com/basketikun/chatgpt2api/internal/repository"
 	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 	fhttp "github.com/bogdanfinn/fhttp"
 	"github.com/disintegration/imaging"
@@ -81,6 +82,7 @@ type ImageError struct {
 	Param          any
 	ConversationID string
 	AccountEmail   string
+	RetryAfter     int
 }
 
 func (e *ImageError) Error() string { return e.Err.Error() }
@@ -118,17 +120,28 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		accountTypes = allowed
 	}
 	attempted, conversationID, email := map[string]bool{}, "", ""
+	var retryToken string
 	for {
-		token, tokenErr := s.accounts.TextTokenForModel(ctx, attempted, accountTypes, backendModel)
-		if tokenErr != nil {
-			err = tokenErr
-			break
+		token := retryToken
+		retryToken = ""
+		retrying := token != ""
+		if !retrying {
+			var tokenErr error
+			token, tokenErr = s.accounts.TextTokenForModel(ctx, attempted, accountTypes, backendModel)
+			if tokenErr != nil {
+				err = tokenErr
+				break
+			}
 		}
 		attempted[token] = true
 		account, accountErr := s.accounts.Account(ctx, token)
 		if accountErr != nil {
 			err = accountErr
 			break
+		}
+		// 刷新可能同时更新套餐或账号状态。使用最新记录重新核对授权。
+		if account.Status == "禁用" || account.Status == "异常" || (accountTypes != nil && !accountTypes[account.Type]) {
+			continue
 		}
 		email = ""
 		if account.Email != nil {
@@ -166,11 +179,19 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		if emitted || !invalidTokenError(err) {
 			break
 		}
-		refreshed, refreshErr := s.accounts.RefreshToken(ctx, token, true)
-		if refreshErr == nil && refreshed != "" && refreshed != token && !attempted[refreshed] {
+		if retrying {
+			s.accounts.MarkInvalidIfTokenMatches(ctx, account.ID, token, err.Error())
 			continue
 		}
-		s.accounts.RemoveInvalid(ctx, token)
+		refreshed, authFailed, refreshErr := s.accounts.RefreshAfterUnauthorized(ctx, token)
+		if refreshErr == nil && refreshed != "" && refreshed != token && !attempted[refreshed] {
+			// 正常选号按邮箱排除已试过的账号，刷新成功后直接重试一次。
+			retryToken = refreshed
+			continue
+		}
+		if authFailed {
+			s.accounts.MarkInvalidIfTokenMatches(ctx, account.ID, token, err.Error())
+		}
 	}
 	if err == nil {
 		callLog.Update(map[string]any{"conversation_id": conversationID})
@@ -256,14 +277,44 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	}
 	token, err := s.accounts.ImageToken(ctx, routes, plans)
 	if err != nil {
-		return ImageResult{}, false, newImageError(err)
+		imageErr := newImageError(err)
+		if imageErr.Code == "no_authorized_image_account" {
+			callLog.Add("无符合该密钥授权套餐/线路的可用账号", map[string]any{"position": index, "plans": plans, "routes": routes})
+		}
+		return ImageResult{}, false, imageErr
 	}
 	success := false
 	defer func() { s.accounts.ReleaseImageToken(context.Background(), token, success) }()
 	account, _ := s.accounts.Account(ctx, token)
-	// 获取账号可能需要等待，模型和推理强度必须来自等待结束后的同一份配置。
-	cfg := s.config.Snapshot()
+	// 先领取账号，再用同一份配置准备和发出上游请求。
+	account.AccessToken = token
 	codex := account.IsCodex && slices.Contains(routes, "codex")
+	data, conversationID, err := s.requestImage(ctx, request, callLog, index, account, codex, s.config.Snapshot())
+	if err != nil {
+		imageErr := newImageError(err)
+		imageErr.ConversationID = conversationID
+		if account.Email != nil {
+			imageErr.AccountEmail = *account.Email
+		}
+		return ImageResult{}, imageRetryable(imageErr), imageErr
+	}
+	result, err := s.saveGeneratedImage(ctx, request, callLog, index, data)
+	if err != nil {
+		imageErr := newImageError(err)
+		imageErr.ConversationID = conversationID
+		if account.Email != nil {
+			imageErr.AccountEmail = *account.Email
+		}
+		return ImageResult{}, true, imageErr
+	}
+	success = true
+	return result, false, nil
+}
+
+// 两种调度共用生成、流式取图与保存逻辑，配额和冷却的结算由各自的调用方处理。
+func (s *AIService) requestImage(ctx context.Context, request ImageRequest, callLog *CallLog, index int, account repository.Account, codex bool, cfg config.RuntimeSettings) ([]byte, string, error) {
+	token := account.AccessToken
+	var err error
 	email := ""
 	if account.Email != nil {
 		email = *account.Email
@@ -303,6 +354,7 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			if conversationID != "" {
 				callLog.Add("上游对话已结束", map[string]any{"conversation_id": conversationID, "position": index})
 			}
+			// 会话未结束时继续轮询，只有最终错误才交给动态调度判断冷却。
 			var ids []string
 			ids, err = client.ResolveImageIDs(ctx, stream, func() {
 				callLog.Add("开始轮询上游图片", map[string]any{"conversation_id": conversationID, "position": index})
@@ -313,17 +365,14 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			}
 		}
 	}
-	if err != nil {
-		imageErr := newImageError(err)
-		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
-		return ImageResult{}, imageRetryable(imageErr), imageErr
-	}
+	return data, conversationID, err
+}
+
+func (s *AIService) saveGeneratedImage(ctx context.Context, request ImageRequest, callLog *CallLog, index int, data []byte) (ImageResult, error) {
 	callLog.Add("正在保存图片", map[string]any{"position": index, "bytes": len(data)})
-	stored, err := s.images.Save(ctx, data, request.BaseURL)
+	stored, err := s.images.Save(ctx, data, request.BaseURL, request.Prompt)
 	if err != nil {
-		imageErr := newImageError(err)
-		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
-		return ImageResult{}, true, imageErr
+		return ImageResult{}, err
 	}
 	result := ImageResult{URL: stored.URL, RevisedPrompt: request.Prompt}
 	if stored.Width != nil && stored.Height != nil {
@@ -334,8 +383,7 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		result.B64 = base64.StdEncoding.EncodeToString(data)
 	}
 	callLog.Add("图片已保存", map[string]any{"position": index, "url": stored.URL})
-	success = true
-	return result, false, nil
+	return result, nil
 }
 
 func (s *AIService) fetchFallbackImage(ctx context.Context, fallbackURL string) ([]byte, int, string, error) {
@@ -505,11 +553,44 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	request.Images = applyMasks(request.Images, request.Masks)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// 多图请求在本地排队，等待本次请求的其他图片完成时不占用选号超时。
+	var slots chan struct{}
+	if cfg.Image.SchedulingMode == "dynamic" && request.Count > 1 {
+		var routes, plans []string
+		if callLog != nil {
+			routes, plans = callLog.identity.Routes, callLog.identity.Plans
+		}
+		capacity, err := s.accounts.ImageCapacity(ctx, routes, plans, len(request.Images) > 0)
+		if err != nil {
+			callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
+			return nil, newImageError(err)
+		}
+		// 容量为零时仍由一次选号区分授权、冷却和其他请求占满的情况。
+		slots = make(chan struct{}, max(1, min(capacity, request.Count)))
+	}
 	results := make([]ImageResult, request.Count)
 	errs := make(chan error, request.Count)
 	var wait sync.WaitGroup
 	for index := range request.Count {
 		wait.Go(func() {
+			if cfg.Image.SchedulingMode == "dynamic" {
+				if slots != nil {
+					select {
+					case slots <- struct{}{}:
+						defer func() { <-slots }()
+					case <-runCtx.Done():
+						return
+					}
+				}
+				result, err := s.generateDynamicWithRetry(runCtx, request, callLog, index, cfg.Image.AccountRetries)
+				if err != nil {
+					errs <- err
+					cancel()
+					return
+				}
+				results[index] = result
+				return
+			}
 			for attempt := 0; runCtx.Err() == nil; attempt++ {
 				result, retryable, err := s.generateImage(runCtx, request, callLog, index)
 				if err == nil {

@@ -66,6 +66,12 @@ func (h *SystemHandler) updateSettings(c *gin.Context) {
 		return
 	}
 	result, err := h.config.Update(body)
+	if _, changed := body["image_scheduling_mode"]; changed && err == nil && h.ai != nil {
+		if migrateErr := h.ai.PrepareImageScheduling(c.Request.Context()); migrateErr != nil {
+			writeError(c, http.StatusInternalServerError, errors.New("设置已保存，迁移历史限流账号失败："+migrateErr.Error()))
+			return
+		}
+	}
 	writeResult(c, gin.H{"config": result}, err)
 }
 

@@ -32,6 +32,7 @@ func main() {
 	proxyService := service.NewProxyService(cfg)
 	accountService := service.NewAccountService(repo, proxyService)
 	imageService := service.NewImageService(repo, cfg)
+	uploadService := service.NewUploadService(cfg)
 	logService := service.NewLogService(repo)
 	conversationService := service.NewConversationService(repo)
 	catalogService := service.NewCatalogService(accountService, proxyService, cfg)
@@ -47,10 +48,11 @@ func main() {
 	systemHandler.RegisterVersion(engine)
 	imageHandler := handler.NewImageHandler(imageService)
 	imageHandler.RegisterPublic(engine)
-	taskHandler := handler.NewTaskHandler(taskService)
+	taskHandler := handler.NewTaskHandler(taskService).WithUploads(uploadService, imageService, cfg)
 	identity := handler.Identity(authService)
 	api := engine.Group("/api", identity)
 	handler.NewConversationHandler(conversationService).RegisterRoutes(api)
+	handler.NewUploadHandler(uploadService).RegisterRoutes(api)
 	taskHandler.RegisterRoutes(api)
 	admin := engine.Group("/api", identity, handler.Admin)
 	handler.NewAccountHandler(accountService).RegisterRoutes(admin)
@@ -63,7 +65,7 @@ func main() {
 	handler.NewOverviewHandler(service.NewOverviewService(repo)).RegisterRoutes(admin)
 	v1 := engine.Group("/v1", identity)
 	handler.NewCatalogHandler(catalogService, cfg).RegisterRoutes(v1)
-	handler.NewAIHandler(aiService, logService).RegisterRoutes(v1)
+	handler.NewAIHandler(aiService, logService).WithUploads(uploadService, imageService, cfg).RegisterRoutes(v1)
 	handler.NewAudioHandler(audioService, logService).RegisterRoutes(v1)
 	engine.NoRoute(handler.Static("web"))
 	started := time.Now().UTC()
@@ -77,8 +79,12 @@ func main() {
 		log.Printf("重置账号图片并发计数失败: %v", err)
 	}
 
+	if err := accountService.PrepareImageScheduling(ctx); err != nil {
+		log.Printf("迁移历史限流账号失败: %v", err)
+	}
+
 	scheduler := service.NewScheduler(accountService, imageService, taskService, logService, cfg)
-	scheduler.Run(ctx)
+	scheduler.WithUploads(uploadService).Run(ctx)
 	server := &http.Server{Addr: net.JoinHostPort(cfg.Bind, cfg.Port), Handler: engine, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

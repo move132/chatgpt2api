@@ -19,7 +19,10 @@ var ErrTokenInvalidated = errors.New("token invalidated")
 type ImageGenerationError struct {
 	Message         string
 	PolicyViolation bool
+	cause           error
 }
+
+func (e *ImageGenerationError) Unwrap() error { return e.cause }
 
 func (e *ImageGenerationError) Error() string {
 	if strings.TrimSpace(e.Message) != "" {
@@ -124,7 +127,7 @@ var imageFailureKeywords = []string{
 // 仅用于上游输出文本与错误描述，切勿传入用户的原始请求 Prompt。
 func IsContentPolicyMessage(text string) bool {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || isToolCallParamsJSON(trimmed) {
+	if trimmed == "" || IsToolCallParamsJSON(trimmed) {
 		return false
 	}
 	lower := strings.ToLower(trimmed)
@@ -139,7 +142,7 @@ func IsContentPolicyMessage(text string) bool {
 // isImageFailureMessage 判断会话中已落盘的助手/工具文本是否属于明确的非策略类生图失败提示。
 func isImageFailureMessage(text string) bool {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || isToolCallParamsJSON(trimmed) {
+	if trimmed == "" || IsToolCallParamsJSON(trimmed) {
 		return false
 	}
 	lower := strings.ToLower(trimmed)
@@ -151,9 +154,9 @@ func isImageFailureMessage(text string) bool {
 	return false
 }
 
-// isToolCallParamsJSON 识别上游在异步生图中间态偶发输出的生图工具调用参数 JSON
+// IsToolCallParamsJSON 识别上游在异步生图中间态偶发输出的生图工具调用参数 JSON
 // （例如 {"size":"1792x1024","n":1} 或含 referenced_image_ids 的对象），避免误判为错误。
-func isToolCallParamsJSON(text string) bool {
+func IsToolCallParamsJSON(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	if strings.Contains(trimmed, `"referenced_image_ids"`) {
 		return true
@@ -189,16 +192,44 @@ type UpstreamHTTPError struct {
 	Context    string
 	StatusCode int
 	Body       string
+	RetryAfter string
 }
 
 func (e *UpstreamHTTPError) Error() string {
 	return fmt.Sprintf("%s failed: HTTP %d: %s", e.Context, e.StatusCode, e.Body)
 }
 
+// CodexStreamError 保留流式错误中的限流代码和重置时间，供调度层判断冷却时间。
+type CodexStreamError struct {
+	Code            string
+	Message         string
+	ResetsAt        int64
+	ResetsInSeconds int
+}
+
+func (e *CodexStreamError) Error() string {
+	if reason := firstNonEmpty(e.Message, e.Code); reason != "" {
+		return "Codex 图片生成失败: " + reason
+	}
+	return "Codex 图片生成失败"
+}
+
 func responseError(context string, response *http.Response) error {
 	body, _ := io.ReadAll(response.Body)
 	response.Body.Close()
-	return &UpstreamHTTPError{Context: context, StatusCode: response.StatusCode, Body: string(body)}
+	return &UpstreamHTTPError{
+		Context:    context,
+		StatusCode: response.StatusCode,
+		Body:       string(body),
+		RetryAfter: strings.TrimSpace(response.Header.Get("Retry-After")),
+	}
+}
+
+func isPostGenerationRetrievalContext(ctx string) bool {
+	return strings.HasPrefix(ctx, "/backend-api/conversations/") ||
+		strings.HasPrefix(ctx, "/backend-api/conversation/") ||
+		strings.HasPrefix(ctx, "/backend-api/files/download/") ||
+		ctx == "image download"
 }
 
 // transientFragments match connection-level failures that are worth retrying.

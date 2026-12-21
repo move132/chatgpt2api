@@ -6,12 +6,21 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/repository"
 	"github.com/basketikun/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
-type TaskHandler struct{ service *service.TaskService }
+type TaskHandler struct {
+	service  *service.TaskService
+	resolver *localImageResolver
+}
+
+func (h *TaskHandler) WithUploads(uploads *service.UploadService, images *service.ImageService, cfg *config.Config) *TaskHandler {
+	h.resolver = newLocalImageResolver(uploads, images, cfg)
+	return h
+}
 
 func NewTaskHandler(service *service.TaskService) *TaskHandler { return &TaskHandler{service: service} }
 func (h *TaskHandler) RegisterRoutes(router *gin.RouterGroup) {
@@ -57,7 +66,7 @@ func (h *TaskHandler) imageGeneration(c *gin.Context) {
 	writeTask(c, item, err)
 }
 func (h *TaskHandler) imageEdit(c *gin.Context) {
-	request, err := parseImageRequest(c)
+	request, err := parseImageRequestWithResolver(c, h.resolver)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
