@@ -338,14 +338,29 @@ func (s *AIService) reviewRequest(ctx context.Context, input ReviewInput, callLo
 	if prompt == "" {
 		prompt = DefaultAIReviewPrompt
 	}
-	content, attachedImages := buildReviewMessageContent(prompt, reviewText, input.Images, settings.ReviewImages)
+	// 文本与图片分开审：先按纯文本格式审提示词，保证带图与否判定一致；再带图审核图片。
+	if hasText {
+		content, _ := buildReviewMessageContent(prompt, reviewText, nil, false)
+		if err := s.reviewOnce(ctx, settings, baseURL, apiKey, model, content, 0, "text", input, reviewText, callLog); err != nil {
+			return err
+		}
+	}
+	if hasImages {
+		content, attachedImages := buildReviewMessageContent(prompt, reviewText, input.Images, true)
+		return s.reviewOnce(ctx, settings, baseURL, apiKey, model, content, attachedImages, "image", input, reviewText, callLog)
+	}
+	return nil
+}
 
+// reviewOnce 发起一次审核调用。target 为 "text" 或 "image"，用于日志区分。
+func (s *AIService) reviewOnce(ctx context.Context, settings config.AIReviewSettings, baseURL, apiKey, model string, content any, attachedImages int, target string, input ReviewInput, reviewText string, callLog *CallLog) error {
 	onFailure := func(event map[string]any) error {
+		event["target"] = target
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		logJSONEvent(event)
-		callLog.Add("AI 审核异常", map[string]any{"event": event["event"], "fail_open": settings.FailOpen, "error": event["error"]})
+		callLog.Add("AI 审核异常", map[string]any{"target": target, "event": event["event"], "fail_open": settings.FailOpen, "error": event["error"]})
 		if settings.FailOpen {
 			return nil
 		}
@@ -357,6 +372,14 @@ func (s *AIService) reviewRequest(ctx context.Context, input ReviewInput, callLo
 		}
 	}
 
+	if target == "image" && attachedImages == 0 {
+		return onFailure(map[string]any{
+			"event":       "ai_review_image_preparation_failed",
+			"error":       "所有待审核图片均无法处理",
+			"scope":       input.Scope,
+			"image_count": len(input.Images),
+		})
+	}
 	raw, statusCode, bodyPreview, err := s.callAIReviewModel(ctx, baseURL, apiKey, model, content)
 	if err != nil {
 		return onFailure(map[string]any{
@@ -391,17 +414,18 @@ func (s *AIService) reviewRequest(ctx context.Context, input ReviewInput, callLo
 	kind, normalized := classifyReviewDecision(decisionRaw)
 	switch kind {
 	case "allow":
-		callLog.Add("AI 审核通过", map[string]any{"model": model, "attached_images": attachedImages})
+		callLog.Add("AI 审核通过", map[string]any{"target": target, "model": model, "attached_images": attachedImages})
 		return nil
 	case "reject":
 		logJSONEvent(map[string]any{
 			"event":           "ai_review_rejected",
 			"scope":           input.Scope,
+			"target":          target,
 			"model":           model,
 			"attached_images": attachedImages,
 			"decision":        truncatePreview(normalized, 100),
 		})
-		callLog.Add("AI 审核未通过", map[string]any{"model": model, "attached_images": attachedImages})
+		callLog.Add("AI 审核未通过", map[string]any{"target": target, "model": model, "attached_images": attachedImages})
 		return &ReviewError{
 			Err:    errors.New("AI 审核未通过，拒绝本次任务"),
 			Status: http.StatusBadRequest,

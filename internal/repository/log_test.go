@@ -50,7 +50,7 @@ func TestFailRunningLogsAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	items, n, err := db.Logs(ctx, "", "", 1, 200)
+	items, n, err := db.Logs(ctx, "", "", "", 1, 200)
 	if err != nil || n != 106 || len(items) != 106 {
 		t.Fatalf("rows=%d err=%v", n, err)
 	}

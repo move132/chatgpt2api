@@ -53,7 +53,8 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 		request.Model = cfg.ImageModelName
 	}
 	// 已满时避免发起外部审核。审核可能很慢，完成后仍须在入队时复查。
-	if s.config.AIReviewSettings().Enabled {
+	reviewEnabled := s.config.AIReviewSettings().Enabled
+	if reviewEnabled {
 		if err := s.checkCapacity(ctx, identity.ID); err != nil {
 			return repository.Task{}, err
 		}
@@ -61,13 +62,12 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	if cfg.BaseURL != "" {
 		request.BaseURL = cfg.BaseURL
 	}
-	if s.ai != nil && s.config.MatchSensitiveWord(request.Prompt) == "" {
-		path := map[string]string{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[kind]
-		if err := s.ai.ReviewImageRequest(ctx, request, nil); err != nil {
-			if s.ai.logs != nil {
-				callLog := s.ai.logs.NewCallLog(identity, path, request.Model, kind+" ", request.Prompt, time.Now())
-				callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
-			}
+	// 审核过程写入同一条调用日志，后续生成沿用该日志，便于区分通过、拒绝与失败放行。
+	var callLog *CallLog
+	if reviewEnabled && s.ai != nil && s.config.MatchSensitiveWord(request.Prompt) == "" {
+		callLog = s.newCallLog(identity, kind, request.Model, request.Prompt)
+		if err := s.ai.ReviewImageRequest(ctx, request, callLog); err != nil {
+			callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 			return repository.Task{}, err
 		}
 		request.Reviewed = true
@@ -81,10 +81,20 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	now := time.Now().UTC()
 	item := repository.Task{OwnerID: identity.ID, HistoryID: historyID, TurnID: turnID, Title: taskTitle, Type: kind, Status: "queued", Prompt: request.Prompt, Model: request.Model, Size: request.Size, Quality: request.Quality, OutputCount: request.Count, BaseURL: request.BaseURL, CreatedAt: now, UpdatedAt: now}
 	item, err := s.enqueue(ctx, item)
-	if err == nil {
-		go s.runImage(identity, item, request)
+	if err != nil {
+		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
+		return item, err
 	}
-	return item, err
+	go s.runImage(identity, item, request, callLog)
+	return item, nil
+}
+
+func (s *TaskService) newCallLog(identity Identity, kind, model, prompt string) *CallLog {
+	if s.ai == nil || s.ai.logs == nil {
+		return nil
+	}
+	path := map[string]string{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[kind]
+	return s.ai.logs.NewCallLog(identity, path, model, kind+" ", prompt, time.Now())
 }
 
 func (s *TaskService) checkCapacity(ctx context.Context, owner string) error {
@@ -118,13 +128,15 @@ func (s *TaskService) enqueue(ctx context.Context, item repository.Task) (reposi
 	return s.repo.SaveTask(ctx, item)
 }
 
-func (s *TaskService) runImage(identity Identity, task repository.Task, request ImageRequest) {
+func (s *TaskService) runImage(identity Identity, task repository.Task, request ImageRequest, callLog *CallLog) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	task.Status, task.Progress, task.StartedAt, task.UpdatedAt = "running", "", &now, now
 	_, err := s.repo.SaveTask(ctx, task)
 	started := time.Now()
-	callLog := s.ai.logs.NewCallLog(identity, map[string]string{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[task.Type], task.Model, task.Type+" ", task.Prompt, started)
+	if callLog == nil {
+		callLog = s.newCallLog(identity, task.Type, task.Model, task.Prompt)
+	}
 	var results []ImageResult
 	if err == nil {
 		results, err = s.ai.Images(ctx, request, callLog)
