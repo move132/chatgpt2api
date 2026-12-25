@@ -37,28 +37,36 @@ type (
 		IDToken       string  `gorm:"type:text;not null" json:"id_token"`
 		Email         *string `gorm:"size:255;uniqueIndex" json:"email"`
 		UserID        *string `gorm:"size:255" json:"user_id"`
-		AccountID     string  `gorm:"size:255;not null" json:"account_id"`
-		Type          string  `gorm:"size:32;not null;default:free;index:idx_acc_sched,priority:2" json:"type"`
-		IsCodex       bool    `gorm:"not null;default:false;index:idx_acc_sched,priority:3" json:"is_codex"`
-		Status        string  `gorm:"size:32;not null;default:正常;index:idx_acc_sched,priority:1" json:"status"`
-		Quota         int     `gorm:"not null;default:0" json:"quota"`
-		Proxy         string  `gorm:"type:text;not null" json:"proxy"`
-		Remaining     int     `gorm:"not null;default:0" json:"remaining"`
-		ResetAfter    *string `gorm:"size:64" json:"reset_after"`
-		Success       int     `gorm:"not null;default:0" json:"success"`
-		Fail          int     `gorm:"not null;default:0" json:"fail"`
-		LastUsedAt    *string `gorm:"size:32;index:idx_acc_sched,priority:4" json:"last_used_at"`
-		LastRefreshAt *string `gorm:"size:32" json:"last_refresh_at"`
-		LastError     *string `gorm:"type:text" json:"last_error"`
-		CreatedAt     string  `gorm:"size:32;not null" json:"created_at"`
-		ImageInflight int     `gorm:"not null;default:0" json:"image_inflight"`
+		AccountID            string  `gorm:"size:255;not null" json:"account_id"`
+		Type                 string  `gorm:"size:64;not null;default:free;index:idx_acc_sched,priority:2" json:"type"`
+		IsCodex              bool    `gorm:"not null;default:false;index:idx_acc_sched,priority:3" json:"is_codex"`
+		Status               string  `gorm:"size:32;not null;default:正常;index:idx_acc_sched,priority:1" json:"status"`
+		Quota                int     `gorm:"not null;default:0" json:"quota"`
+		Proxy                string  `gorm:"type:text;not null" json:"proxy"`
+		Remaining            int     `gorm:"not null;default:0" json:"remaining"`
+		ResetAfter           *string `gorm:"size:64" json:"reset_after"`
+		Success              int     `gorm:"not null;default:0" json:"success"`
+		Fail                 int     `gorm:"not null;default:0" json:"fail"`
+		LastUsedAt           *string `gorm:"size:32;index:idx_acc_sched,priority:4" json:"last_used_at"`
+		LastRefreshAt        *string `gorm:"size:32" json:"last_refresh_at"`
+		LastError            *string `gorm:"type:text" json:"last_error"`
+		CreatedAt            string  `gorm:"size:32;not null" json:"created_at"`
+		ImageInflight        int     `gorm:"not null;default:0" json:"image_inflight"`
+		UploadInflight       int     `gorm:"not null;default:0" json:"upload_inflight"`
+		ImageCooldownUntil   int64   `gorm:"not null;default:0" json:"image_cooldown_until"`
+		UploadCooldownUntil  int64   `gorm:"not null;default:0" json:"upload_cooldown_until"`
+		CooldownReason       *string `gorm:"size:255" json:"cooldown_reason"`
+		ImageCooldownStreak  int     `gorm:"not null;default:0" json:"image_cooldown_streak"`
+		UploadCooldownStreak int     `gorm:"not null;default:0" json:"upload_cooldown_streak"`
+		DailyImageDate       string  `gorm:"size:16;not null;default:''" json:"daily_image_date"`
+		DailyImageCount      int     `gorm:"not null;default:0" json:"daily_image_count"`
 	}
 	APIKey struct {
 		ID         string    `gorm:"type:varchar(32);primaryKey"`
 		Name       string    `gorm:"type:varchar(255);not null;uniqueIndex:api_key_role_name"`
 		Role       string    `gorm:"type:varchar(16);not null;uniqueIndex:api_key_role_name"`
 		Key        string    `gorm:"type:varchar(255);not null;uniqueIndex"`
-		Plan       string    `gorm:"type:varchar(32);not null;default:free"`
+		Plan       string    `gorm:"type:varchar(1024);not null;default:free"`
 		Route      string    `gorm:"type:varchar(32);not null;default:web"`
 		Enabled    bool      `gorm:"not null"`
 		CreatedAt  time.Time `gorm:"not null"`
@@ -84,6 +92,7 @@ type (
 		Storage       string `gorm:"size:16;not null"`
 		Local, WebDAV bool   `gorm:"not null"`
 		RemoteURL     string `gorm:"type:text;not null"`
+		Prompt        string `gorm:"type:text"`
 		Width, Height *int
 		CreatedAt     string `gorm:"size:32;not null;index"`
 	}
@@ -190,7 +199,9 @@ func Open(databaseURL string) (*Repository, error) {
 		pw, _ := u.User.Password()
 		mc := mysqlDriver.Config{User: u.User.Username(), Passwd: pw, Net: "tcp", Addr: u.Host, DBName: strings.TrimPrefix(u.Path, "/"), Params: map[string]string{}, ParseTime: true, ClientFoundRows: true, Loc: time.UTC}
 		for k, vals := range u.Query() {
-			config.SetIf(mc.Params, k, vals[max(0, len(vals)-1)], len(vals) > 0)
+			if len(vals) > 0 {
+				mc.Params[k] = vals[len(vals)-1]
+			}
 		}
 		dialector = mysql.Open(mc.FormatDSN())
 	} else if isSQLite {
@@ -231,13 +242,218 @@ func Open(databaseURL string) (*Repository, error) {
 	})
 	return iff(err == nil, &Repository{db: db}, nil), err
 }
-func (r *Repository) Close() error { db, e := r.db.DB(); return config.Lazy(e == nil, db.Close, e) }
+func (r *Repository) Close() error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	db, e := r.db.DB()
+	if e != nil {
+		return e
+	}
+	return db.Close()
+}
+func (a Account) EffectiveStatus(dailyLimit int, now time.Time) (string, string) {
+	if a.Status != "正常" {
+		return a.Status, ""
+	}
+	nowUnix := now.Unix()
+	today := ShanghaiDay(now)
+	imgCool := a.ImageCooldownUntil > nowUnix
+	upCool := a.UploadCooldownUntil > nowUnix
+	dailyHit := dailyLimit > 0 && a.DailyImageDate == today && a.DailyImageCount >= dailyLimit
+	switch {
+	case imgCool && upCool:
+		return "生图冷却", "both"
+	case imgCool:
+		return "生图冷却", "image"
+	case upCool:
+		return "上传冷却", "upload"
+	case dailyHit:
+		return "达日上限", "daily_limit"
+	default:
+		return "正常", ""
+	}
+}
+func (a Account) IsCoolingOrCapped(dailyLimit int, now time.Time) bool {
+	if a.Status != "正常" {
+		return false
+	}
+	_, kind := a.EffectiveStatus(dailyLimit, now)
+	return kind != ""
+}
+func (a Account) TodayImageCount(now time.Time) int {
+	if a.DailyImageDate == ShanghaiDay(now) {
+		return a.DailyImageCount
+	}
+	return 0
+}
 func (r *Repository) AccountByID(c Ctx, id int64) (Account, error) {
 	return First[Account](r.DB(c).Where("id = ?", id))
 }
 func (r *Repository) AccountByEmail(c Ctx, email string) (a Account, err error) {
 	config.Steps(func() { err = iff(email == "", ErrNotFound, nil) }, func() { run(&err, func() { a, err = First[Account](r.DB(c).Where("email = ?", email)) }) })
 	return a, err
+}
+func (r *Repository) AccountTypes(ctx Ctx) ([]string, error) {
+	var types []string
+	err := r.DB(ctx).Model(&Account{}).Distinct().Order("type").Pluck("type", &types).Error
+	return types, err
+}
+func (r *Repository) AccountPage(ctx Ctx, page, pageSize int, query, accountType, status string) ([]Account, int64, []string, error) {
+	db := r.DB(ctx).Model(&Account{})
+	if query != "" {
+		op := iff(r.Dialect() == "postgres", "ILIKE", "LIKE")
+		db = db.Where("email "+op+" ?", "%"+query+"%")
+	}
+	if accountType != "" {
+		db = db.Where("type = ?", accountType)
+	}
+	if status != "" {
+		db = db.Where("status = ?", status)
+	}
+	var total int64
+	if err := db.Count(&total).Error; err != nil {
+		return nil, 0, nil, err
+	}
+	items, err := All[Account](db.Order("id").Offset((page - 1) * pageSize).Limit(pageSize))
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	types, err := r.AccountTypes(ctx)
+	return items, total, types, err
+}
+func (r *Repository) AccountPageWithLimit(ctx Ctx, page, pageSize int, query, accountType, status string, dailyLimit int, now time.Time) ([]Account, int64, []string, error) {
+	db := r.DB(ctx).Model(&Account{})
+	if query != "" {
+		op := iff(r.Dialect() == "postgres", "ILIKE", "LIKE")
+		db = db.Where("email "+op+" ?", "%"+query+"%")
+	}
+	if accountType != "" {
+		db = db.Where("type = ?", accountType)
+	}
+	nowUnix := now.Unix()
+	today := ShanghaiDay(now)
+	switch status {
+	case "":
+	case "限流", "冷却中":
+		if dailyLimit > 0 {
+			db = db.Where(
+				"status = ? AND (image_cooldown_until > ? OR upload_cooldown_until > ? OR (COALESCE(daily_image_date, '') = ? AND daily_image_count >= ?))",
+				"正常", nowUnix, nowUnix, today, dailyLimit,
+			)
+		} else {
+			db = db.Where("status = ? AND (image_cooldown_until > ? OR upload_cooldown_until > ?)", "正常", nowUnix, nowUnix)
+		}
+	case "生图冷却":
+		db = db.Where("status = ? AND image_cooldown_until > ?", "正常", nowUnix)
+	case "上传冷却":
+		db = db.Where("status = ? AND image_cooldown_until <= ? AND upload_cooldown_until > ?", "正常", nowUnix, nowUnix)
+	case "达日上限":
+		if dailyLimit > 0 {
+			db = db.Where("status = ? AND COALESCE(daily_image_date, '') = ? AND daily_image_count >= ?", "正常", today, dailyLimit)
+		} else {
+			db = db.Where("1 = 0")
+		}
+	case "正常":
+		if dailyLimit > 0 {
+			db = db.Where(
+				"status = ? AND image_cooldown_until <= ? AND upload_cooldown_until <= ? AND (COALESCE(daily_image_date, '') != ? OR daily_image_count < ?)",
+				"正常", nowUnix, nowUnix, today, dailyLimit,
+			)
+		} else {
+			db = db.Where("status = ? AND image_cooldown_until <= ? AND upload_cooldown_until <= ?", "正常", nowUnix, nowUnix)
+		}
+	default:
+		db = db.Where("status = ?", status)
+	}
+	var total int64
+	if err := db.Count(&total).Error; err != nil {
+		return nil, 0, nil, err
+	}
+	items, err := All[Account](db.Order("id").Offset((page - 1) * pageSize).Limit(pageSize))
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	types, err := r.AccountTypes(ctx)
+	return items, total, types, err
+}
+func (r *Repository) AccountSummary(ctx Ctx) (map[string]int64, error) {
+	var rows []struct {
+		Status   string
+		Count    int64
+		Quota    int64
+		Inflight int64
+	}
+	if err := r.DB(ctx).Model(&Account{}).Select("status, COUNT(*) AS count, COALESCE(SUM(remaining), 0) AS quota, COALESCE(SUM(image_inflight), 0) AS inflight").Group("status").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	result := map[string]int64{"total": 0, "active": 0, "limited": 0, "abnormal": 0, "disabled": 0, "quota": 0, "inflight": 0}
+	for _, row := range rows {
+		result["total"] += row.Count
+		result["inflight"] += row.Inflight
+		switch row.Status {
+		case "正常":
+			result["active"] += row.Count
+			result["quota"] += row.Quota
+		case "限流":
+			result["limited"] += row.Count
+		case "异常":
+			result["abnormal"] += row.Count
+		case "禁用":
+			result["disabled"] += row.Count
+		}
+	}
+	return result, nil
+}
+func (r *Repository) AccountSummaryWithLimit(ctx Ctx, dailyLimit int, now time.Time) (map[string]int64, error) {
+	rows, err := r.DB(ctx).Model(&Account{}).
+		Select("status", "image_inflight", "image_cooldown_until", "upload_cooldown_until", "daily_image_date", "daily_image_count", "remaining").Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := map[string]int64{
+		"total":        0,
+		"active":       0,
+		"limited":      0,
+		"abnormal":     0,
+		"disabled":     0,
+		"quota":        0,
+		"inflight":     0,
+		"today_images": 0,
+		"daily_limit":  int64(dailyLimit),
+	}
+	for rows.Next() {
+		var a Account
+		if err := rows.Scan(&a.Status, &a.ImageInflight, &a.ImageCooldownUntil, &a.UploadCooldownUntil, &a.DailyImageDate, &a.DailyImageCount, &a.Remaining); err != nil {
+			return nil, err
+		}
+		result["total"]++
+		result["inflight"] += int64(a.ImageInflight)
+		todayCount := a.TodayImageCount(now)
+		result["today_images"] += int64(todayCount)
+		switch a.Status {
+		case "正常":
+			_, kind := a.EffectiveStatus(dailyLimit, now)
+			if kind != "" {
+				result["limited"]++
+			} else {
+				result["active"]++
+				if dailyLimit > 0 {
+					result["quota"] += int64(max(0, dailyLimit-todayCount))
+				} else {
+					result["quota"] += int64(max(0, a.Remaining))
+				}
+			}
+		case "限流":
+			result["limited"]++
+		case "异常":
+			result["abnormal"]++
+		case "禁用":
+			result["disabled"]++
+		}
+	}
+	return result, rows.Err()
 }
 func (r *Repository) SaveAccounts(ctx Ctx, items []Account) (int, int, error) {
 	added, updated := 0, 0
@@ -248,12 +464,93 @@ func (r *Repository) SaveAccounts(ctx Ctx, items []Account) (int, int, error) {
 			}, func() {
 				var cur, e, nf, _v2, _v3 = Account{}, error(nil), false, error(nil), error(nil)
 				config.Steps(func() { e = tx.Where("email = ?", *item.Email).First(&cur).Error }, func() { nf = errors.Is(e, gorm.ErrRecordNotFound) })
-				alt(e == nil, func() { item.ID, item.ImageInflight, updated = cur.ID, cur.ImageInflight, updated+1 }, func() { do(nf, func() { added++ }) })
+				alt(e == nil, func() {
+					item.ID, item.ImageInflight, updated = cur.ID, cur.ImageInflight, updated+1
+					item.UploadInflight = cur.UploadInflight
+					item.ImageCooldownUntil, item.UploadCooldownUntil = cur.ImageCooldownUntil, cur.UploadCooldownUntil
+					item.ImageCooldownStreak, item.UploadCooldownStreak = cur.ImageCooldownStreak, cur.UploadCooldownStreak
+					item.CooldownReason = cur.CooldownReason
+					item.DailyImageDate, item.DailyImageCount = cur.DailyImageDate, cur.DailyImageCount
+				}, func() { do(nf, func() { added++ }) })
 				config.Steps(func() { _v2 = iff(nf, nil, e) }, func() { _v3 = config.Lazy(e == nil || nf, func() error { return tx.Save(&item).Error }, nil) }, func() { err = cmp.Or(_v2, _v3) })
 			})
 		}
 		return err
 	})
+}
+func (r *Repository) SaveDynamicAccounts(ctx Ctx, items []Account) (int, int, error) {
+	added, updated := 0, 0
+	return added, updated, r.DB(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, item := range items {
+			if item.Email == nil || *item.Email == "" {
+				return errors.New("account email is required")
+			}
+			if item.Status == "" || item.Status == "限流" {
+				item.Status = "正常"
+			}
+			var cur Account
+			err := tx.Where("email = ?", *item.Email).First(&cur).Error
+			if err == nil {
+				if err := tx.Model(&cur).Select("access_token", "refresh_token", "id_token", "user_id", "account_id", "type", "is_codex", "proxy", "last_refresh_at", "last_error").Updates(&item).Error; err != nil {
+					return err
+				}
+				updated++
+				continue
+			} else if errors.Is(err, gorm.ErrRecordNotFound) {
+				added++
+			} else {
+				return err
+			}
+			if err := tx.Save(&item).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+func (r *Repository) ReplaceAccountTokenIfMatches(ctx Ctx, id int64, oldAccessToken string, item Account) (Account, bool, error) {
+	values := M{
+		"access_token":    item.AccessToken,
+		"refresh_token":   item.RefreshToken,
+		"id_token":        item.IDToken,
+		"user_id":         item.UserID,
+		"account_id":      item.AccountID,
+		"type":            item.Type,
+		"is_codex":        item.IsCodex,
+		"last_refresh_at": item.LastRefreshAt,
+		"last_error":      item.LastError,
+	}
+	res := r.DB(ctx).Model(&Account{}).Where("id = ? AND access_token = ?", id, oldAccessToken).Updates(values)
+	if res.Error != nil {
+		return Account{}, false, res.Error
+	}
+	cur, err := r.AccountByID(ctx, id)
+	if err != nil {
+		return Account{}, false, err
+	}
+	return cur, res.RowsAffected > 0, nil
+}
+func (r *Repository) MarkAccountAbnormalIfTokenMatches(ctx Ctx, id int64, failedToken, lastError string) (bool, error) {
+	values := M{"status": "异常"}
+	if lastError != "" {
+		values["last_error"] = lastError
+	}
+	res := r.DB(ctx).Model(&Account{}).Where("id = ? AND access_token = ? AND status <> ?", id, failedToken, "禁用").Updates(values)
+	return res.RowsAffected > 0, res.Error
+}
+func (r *Repository) DeleteAccountIfTokenMatches(ctx Ctx, id int64, token string) error {
+	return r.DB(ctx).Where("id = ? AND access_token = ? AND status <> ?", id, token, "禁用").Delete(&Account{}).Error
+}
+func (r *Repository) RecordStaticQuota(ctx Ctx, id int64, remaining int, resetAfter string) (Account, error) {
+	status := iff(remaining == 0, "限流", "正常")
+	err := r.DB(ctx).Model(&Account{}).Where("id = ?", id).Updates(M{
+		"quota": remaining, "remaining": remaining, "reset_after": resetAfter, "last_error": nil,
+		"status": gorm.Expr("CASE WHEN status = ? THEN status ELSE ? END", "禁用", status),
+	}).Error
+	if err != nil {
+		return Account{}, err
+	}
+	return r.AccountByID(ctx, id)
 }
 func (r *Repository) UpdateAccount(ctx Ctx, email string, values M) (a Account, err error) {
 	var hasQ, _v0 = false, false
@@ -291,19 +588,62 @@ func (r *Repository) ImageAccountAvailable(ctx Ctx, routes, plans []string, atte
 	res := r.imageAccounts(ctx, routes, plans, attempted).Select("id").Limit(1).Find(&Account{})
 	return res.RowsAffected > 0, res.Error
 }
-func (r *Repository) ReleaseImageAccount(ctx Ctx, email string, success bool, now string) error {
+func (r *Repository) ReleaseImageAccount(ctx Ctx, email string, success bool, now string, updateStatus ...bool) error {
 	return config.Lazy1(email == "", func() error { return ErrNotFound }, func() error {
+		shouldUpdateStatus := len(updateStatus) == 0 || updateStatus[0]
 		vals := M{"image_inflight": gorm.Expr("CASE WHEN image_inflight > 0 THEN image_inflight - 1 ELSE 0 END"), "last_used_at": now}
 		dec := func(c string) any { return gorm.Expr("CASE WHEN " + c + " > 0 THEN " + c + " - 1 ELSE 0 END") }
 		stExpr := gorm.Expr("CASE WHEN status IN (?, ?) THEN status WHEN quota <= 1 THEN ? WHEN status = ? THEN ? ELSE status END", "禁用", "异常", "限流", "限流", "正常")
 		alt(success, func() {
-			vals["success"], vals["quota"], vals["remaining"], vals["status"] = gorm.Expr("success + 1"), dec("quota"), dec("remaining"), stExpr
+			vals["success"], vals["quota"], vals["remaining"] = gorm.Expr("success + 1"), dec("quota"), dec("remaining")
+			if shouldUpdateStatus {
+				vals["status"] = stExpr
+			}
 		}, func() { vals["fail"] = gorm.Expr("fail + 1") })
 		return MustAffect(r.DB(ctx).Model(&Account{}).Where("email = ?", email).Updates(vals))
 	})
 }
 func (r *Repository) ReleaseImageAccountByID(ctx Ctx, id int64) error {
 	return r.DB(ctx).Model(&Account{}).Where("id = ?", id).Update("image_inflight", gorm.Expr("CASE WHEN image_inflight > 0 THEN image_inflight - 1 ELSE 0 END")).Error
+}
+func (r *Repository) ResetAccountImageInflight(ctx Ctx) error {
+	return r.DB(ctx).Model(&Account{}).Where("image_inflight > 0 OR upload_inflight > 0").Updates(M{
+		"image_inflight":  0,
+		"upload_inflight": 0,
+	}).Error
+}
+func (r *Repository) RecoverLegacyLimitedAccounts(ctx Ctx) error {
+	return r.DB(ctx).Model(&Account{}).
+		Where("status = ?", "限流").
+		Updates(M{
+			"status":               "正常",
+			"image_cooldown_until": gorm.Expr("CASE WHEN image_cooldown_until = 0 THEN 1 ELSE image_cooldown_until END"),
+			"quota":                gorm.Expr("CASE WHEN quota <= 0 THEN 120 ELSE quota END"),
+			"remaining":            gorm.Expr("CASE WHEN remaining <= 0 THEN 120 ELSE remaining END"),
+		}).Error
+}
+func (r *Repository) ClearAccountCooldown(ctx Ctx, email string) (Account, error) {
+	values := M{
+		"image_cooldown_until":   0,
+		"upload_cooldown_until":  0,
+		"cooldown_reason":        nil,
+		"image_cooldown_streak":  0,
+		"upload_cooldown_streak": 0,
+	}
+	err := r.DB(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&Account{}).Where("email = ?", email).Updates(values)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		return tx.Model(&Account{}).Where("email = ? AND status = ?", email, "限流").Update("status", "正常").Error
+	})
+	if err != nil {
+		return Account{}, err
+	}
+	return r.AccountByEmail(ctx, email)
 }
 func (r *Repository) SaveFile(ctx Ctx, item File) error {
 	var cur File
@@ -313,6 +653,10 @@ func (r *Repository) SaveFile(ctx Ctx, item File) error {
 		return r.DB(ctx).Model(&File{}).Where("id = ?", cur.ID).Select("*").Omit("id").Updates(&item).Error
 	}
 	return config.Lazy(errors.Is(err, gorm.ErrRecordNotFound), func() error { return r.DB(ctx).Create(&item).Error }, err)
+}
+func (r *Repository) UpdateFileStorage(ctx Ctx, item File) error {
+	return r.DB(ctx).Model(&File{}).Where("path = ?", item.Path).
+		Select("Storage", "Local", "WebDAV", "RemoteURL").Updates(item).Error
 }
 func (r *Repository) Logs(ctx Ctx, startDate, endDate, status string, page, pageSize int) (items []Log, total int64, err error) {
 	var db = (*gorm.DB)(nil)

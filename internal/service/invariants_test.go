@@ -524,3 +524,31 @@ func BenchmarkHotPathsService(b *testing.B) {
 }
 
 var _ = binary.BigEndian
+
+func TestOverviewSystemAndErrStrNilSafety(t *testing.T) {
+	if got := errStr(nil); got != "" {
+		t.Fatalf("errStr(nil) = %q, want empty", got)
+	}
+	if got := redactErr(nil); got != "" {
+		t.Fatalf("redactErr(nil) = %q, want empty", got)
+	}
+	repo, err := repository.Open("sqlite:///" + filepath.Join(t.TempDir(), "sys.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	hub := NewHub(&config.Config{APIKey: "admin-key"}, repo)
+	res := hub.OverviewSystem(context.Background())
+	if res == nil {
+		t.Fatal("OverviewSystem returned nil")
+	}
+	for _, k := range []string{"sampled_at", "memory", "disk", "errors"} {
+		if _, ok := res[k]; !ok {
+			t.Fatalf("OverviewSystem missing key %q: %#v", k, res)
+		}
+	}
+	cached := hub.OverviewSystem(context.Background())
+	if cached["sampled_at"] != res["sampled_at"] {
+		t.Fatalf("expected cached OverviewSystem result within 5s window")
+	}
+}

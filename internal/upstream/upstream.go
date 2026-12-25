@@ -88,11 +88,18 @@ type (
 	ImageGenerationError struct {
 		Message         string
 		PolicyViolation bool
+		cause           error
 	}
 	UpstreamHTTPError struct {
-		Context, Body string
-		StatusCode    int
+		Context, Body, RetryAfter string
+		StatusCode                int
 	}
+	CodexStreamError struct {
+		Code, Message   string
+		ResetsAt        int64
+		ResetsInSeconds int
+	}
+	dynamicImageSchedulingKey struct{}
 )
 
 func iff[T any](ok bool, a, b T) T                            { return config.Iff(ok, a, b) }
@@ -126,6 +133,13 @@ func messageRole(m M) string {
 func (e *UpstreamHTTPError) Error() string {
 	return fmt.Sprintf("%s failed: HTTP %d: %s", e.Context, e.StatusCode, e.Body)
 }
+func (e *CodexStreamError) Error() string {
+	if reason := firstNonEmpty(e.Message, e.Code); reason != "" {
+		return "Codex 图片生成失败: " + reason
+	}
+	return "Codex 图片生成失败"
+}
+func (e *ImageGenerationError) Unwrap() error { return e.cause }
 func (e *ImageGenerationError) Error() string {
 	return cmp.Or(strings.TrimSpace(e.Message), iff(e.PolicyViolation, "Image generation was rejected by upstream content policy", "Image generation failed upstream"))
 }
@@ -136,12 +150,31 @@ func newUpstreamImageError(msg string, pol bool) *ImageGenerationError {
 func matchKeywords(text string, kws []string) bool {
 	t := strings.TrimSpace(text)
 	low := strings.ToLower(t)
-	return t != "" && !isToolCallParamsJSON(t) && slices.ContainsFunc(kws, func(kw string) bool { return strings.Contains(low, kw) })
+	return t != "" && !IsToolCallParamsJSON(t) && slices.ContainsFunc(kws, func(kw string) bool { return strings.Contains(low, kw) })
 }
-func isToolCallParamsJSON(text string) bool {
+func IsToolCallParamsJSON(text string) bool {
 	t := strings.TrimSpace(text)
 	var p M
 	return strings.Contains(t, `"referenced_image_ids"`) || (len(t) >= 2 && t[0] == '{' && t[len(t)-1] == '}' && json.Unmarshal([]byte(t), &p) == nil && len(p) > 0 && p["error"] == nil && p["error_code"] == nil && p["detail"] == nil && (p["aspect_ratio"] != nil || (p["size"] != nil && (p["n"] != nil || p["prompt"] != nil)) || (p["prompt"] != nil && p["message"] == nil)))
+}
+func isToolCallParamsJSON(text string) bool { return IsToolCallParamsJSON(text) }
+func WithDynamicImageScheduling(ctx Ctx) Ctx {
+	return context.WithValue(ctx, dynamicImageSchedulingKey{}, true)
+}
+func isPostGenerationRetrievalContext(ctx string) bool {
+	return strings.HasPrefix(ctx, "/backend-api/conversations/") ||
+		strings.HasPrefix(ctx, "/backend-api/conversation/") ||
+		strings.HasPrefix(ctx, "/backend-api/files/download/") ||
+		ctx == "image download"
+}
+func shouldRetryUpstream(ctx Ctx, err error) bool {
+	if ctx.Value(dynamicImageSchedulingKey{}) == true {
+		var httpErr *UpstreamHTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == 429 && !isPostGenerationRetrievalContext(httpErr.Context) {
+			return false
+		}
+	}
+	return isTransientUpstreamError(err)
 }
 func isTransientUpstreamError(err error) bool {
 	var imgErr, netErr, httpErr, msg = (*ImageGenerationError)(nil), net.Error(nil), (*UpstreamHTTPError)(nil), ""
@@ -159,7 +192,7 @@ func retryTransient(ctx Ctx, budget time.Duration, fn func() error) error {
 	maxDelay := time.Duration(upstreamRetryMaxDelaySeconds * float64(time.Second))
 	for attempt := 0; ; attempt++ {
 		err, rem := fn(), time.Until(deadline)
-		if err == nil || !isTransientUpstreamError(err) || rem <= 0 {
+		if err == nil || !shouldRetryUpstream(ctx, err) || rem <= 0 {
 			return err
 		}
 		serr := sleepWithContext(ctx, min(upstreamRetryBaseDelay*time.Duration(attempt+1), maxDelay, rem))
@@ -210,15 +243,20 @@ func (u *OpenAIBackendAPI) QuotaInfo(ctx Ctx) (rem int, rst string, err error) {
 	var res struct {
 		Limits []struct {
 			Feature    string `json:"feature_name"`
-			Remaining  int    `json:"remaining"`
+			Remaining  *int   `json:"remaining"`
 			ResetAfter string `json:"reset_after"`
 		} `json:"limits_progress"`
 	}
 	err = u.getJSON(ctx, "POST", "/backend-api/conversation/init", M{"gizmo_id": nil, "requested_default_model": nil, "conversation_id": nil, "conversation_origin": nil, "system_hints": nil, "timezone": "Asia/Shanghai", "timezone_offset_min": -480}, false, &res)
-	for _, l := range res.Limits {
-		when(err == nil && l.Feature == "image_gen" && rst == "" && rem == 0, func() { rem, rst = l.Remaining, l.ResetAfter })
+	if err != nil {
+		return 0, "", err
 	}
-	return rem, rst, err
+	for _, l := range res.Limits {
+		if l.Feature == "image_gen" && l.Remaining != nil && *l.Remaining >= 0 {
+			return *l.Remaining, l.ResetAfter, nil
+		}
+	}
+	return 0, "", errors.New("上游未返回有效图片额度")
 }
 func (u *OpenAIBackendAPI) StartConversation(ctx Ctx, m []M, model, effort string, hints []string, search bool, delta strCB, cbs ...strCB) (string, error) {
 	st, err := u.startConversationState(ctx, m, model, effort, hints, search, !slices.Contains(hints, "picture_v2"), delta, firstCB(cbs))
@@ -277,15 +315,13 @@ func (u *OpenAIBackendAPI) ResolveImageIDs(ctx Ctx, stream ImageStreamResult, on
 		if strings.TrimSpace(stream.ConversationID) == "" {
 			return nil, newUpstreamImageError(firstNonEmpty(stText, "ChatGPT 未返回有效会话 ID"), false)
 		}
-		detail, err := u.Conversation(ctx, stream.ConversationID)
-		return config.Lazy2(err != nil, func() ([]string, error) { return nil, err }, func() ([]string, error) {
-			ids, pending, err := inspectImageConversationState(detail, stream.ToolInvoked)
-			if err != nil || len(ids) > 0 || IsContentPolicyMessage(stText) || !pending {
-				return ids, cmp.Or(err, iff(len(ids) == 0, error(newUpstreamImageError(firstNonEmpty(stText, "ChatGPT 未生成图片"), IsContentPolicyMessage(stText))), nil))
-			}
-			when(onPollStart != nil, onPollStart)
-			return u.PollImages(ctx, stream.ConversationID)
-		})
+		stream.ToolInvoked = stream.ToolInvoked || IsToolCallParamsJSON(stText)
+		ids, pending, err := u.inspectImageStream(ctx, stream)
+		if err != nil || len(ids) > 0 || IsContentPolicyMessage(stText) || !pending {
+			return ids, cmp.Or(err, iff(len(ids) == 0, error(newUpstreamImageError(firstNonEmpty(stText, "ChatGPT 未生成图片"), IsContentPolicyMessage(stText))), nil))
+		}
+		when(onPollStart != nil, onPollStart)
+		return u.pollImageStream(ctx, stream)
 	})
 }
 func (u *OpenAIBackendAPI) startConversationState(ctx Ctx, messages []M, model, effort string, hints []string, search, requireText bool, delta, created strCB) (res conversationSSEResult, err error) {
@@ -351,23 +387,28 @@ func (u *OpenAIBackendAPI) Conversation(ctx Ctx, id string) (res M, err error) {
 func (u *OpenAIBackendAPI) DeleteConversation(ctx Ctx, id string) error {
 	return closeResp(u.request(ctx, "DELETE", "/backend-api/conversation/id/"+url.PathEscape(id), nil, nil))
 }
-func (u *OpenAIBackendAPI) PollImages(ctx Ctx, cid string) (ids []string, err error) {
-	var wait, dur, _v0, _v1, _v2 = time.Duration(0), time.Duration(0), false, error(nil), (func())(nil)
-	config.Steps(func() { _v0 = strings.TrimSpace(cid) == "" }, func() { _v1 = error(newUpstreamImageError("ChatGPT 未返回有效会话 ID", false)) }, func() { err = iff(_v0, _v1, nil) }, func() { wait = time.Duration(u.options.ImagePollInitialWait * float64(time.Second)) }, func() { dur = time.Duration(u.options.ImagePollTimeoutSeconds * float64(time.Second)) }, func() { _v2 = func() { err = sleepWithContext(ctx, wait) } }, func() { run(&err, _v2, func() { ids, err = u.PollImagesFor(ctx, cid, dur) }) })
-	return ids, err
+func (u *OpenAIBackendAPI) PollImages(ctx Ctx, cid string) ([]string, error) {
+	return u.pollImageStream(ctx, ImageStreamResult{ConversationID: cid})
+}
+func (u *OpenAIBackendAPI) pollImageStream(ctx Ctx, stream ImageStreamResult) ([]string, error) {
+	initialWait := time.Duration(u.options.ImagePollInitialWait * float64(time.Second))
+	timeout := time.Duration(u.options.ImagePollTimeoutSeconds * float64(time.Second))
+	return u.pollImagesFor(ctx, stream, initialWait, timeout)
 }
 func (u *OpenAIBackendAPI) PollImagesFor(ctx Ctx, cid string, timeout time.Duration) ([]string, error) {
-	if strings.TrimSpace(cid) == "" {
+	return u.pollImagesFor(ctx, ImageStreamResult{ConversationID: cid}, 0, timeout)
+}
+func (u *OpenAIBackendAPI) pollImagesFor(ctx Ctx, stream ImageStreamResult, initialWait, timeout time.Duration) ([]string, error) {
+	if strings.TrimSpace(stream.ConversationID) == "" {
 		return nil, newUpstreamImageError("ChatGPT 未返回有效会话 ID", false)
+	}
+	if err := sleepWithContext(ctx, initialWait); err != nil {
+		return nil, err
 	}
 	deadline := time.Now().Add(timeout)
 	iv := time.Duration(u.options.ImagePollIntervalSeconds * float64(time.Second))
 	for {
-		detail, err := u.Conversation(ctx, cid)
-		if err != nil {
-			return nil, err
-		}
-		ids, pending, err := inspectImageConversation(detail)
+		ids, pending, err := u.inspectImageStream(ctx, stream)
 		if err != nil || len(ids) > 0 || !pending {
 			return ids, cmp.Or(err, iff(!pending && len(ids) == 0, error(newUpstreamImageError("ChatGPT 会话已结束但未生成图片", false)), nil))
 		}
@@ -377,6 +418,19 @@ func (u *OpenAIBackendAPI) PollImagesFor(ctx Ctx, cid string, timeout time.Durat
 			return nil, err
 		}
 	}
+}
+func (u *OpenAIBackendAPI) InspectImageConversation(ctx Ctx, cid string) ([]string, bool, error) {
+	if strings.TrimSpace(cid) == "" {
+		return nil, false, newUpstreamImageError("ChatGPT 未返回有效会话 ID", false)
+	}
+	return u.inspectImageStream(ctx, ImageStreamResult{ConversationID: cid})
+}
+func (u *OpenAIBackendAPI) inspectImageStream(ctx Ctx, stream ImageStreamResult) ([]string, bool, error) {
+	detail, err := u.Conversation(ctx, stream.ConversationID)
+	if err != nil {
+		return nil, false, err
+	}
+	return inspectImageConversationState(detail, stream.ToolInvoked)
 }
 func (u *OpenAIBackendAPI) Upload(ctx Ctx, data []byte, w, h int, ct string, names ...string) (meta M, err error) {
 	name, upURL, fid := firstNonEmpty(append(names, "image.png")...), "", ""
@@ -411,7 +465,7 @@ func doTLS(ctx Ctx, proxy ClientProvider, accProxy string, resource bool, timeou
 	}, func() { r, err = cl.Do(req) }, func() { _v2 = checkAuth && r.StatusCode == 401 }, func() { when(_v2, func() { _ = r.Body.Close(); err = ErrTokenInvalidated }) }, func() { _v3 = r.StatusCode < 200 || r.StatusCode >= 300 }, func() {
 		when(_v3, func() {
 			b, _ := io.ReadAll(r.Body)
-			config.Steps(func() { _ = r.Body.Close() }, func() { err = &UpstreamHTTPError{Context: errCtx, StatusCode: r.StatusCode, Body: string(b)} })
+			config.Steps(func() { _ = r.Body.Close() }, func() { err = &UpstreamHTTPError{Context: errCtx, StatusCode: r.StatusCode, Body: string(b), RetryAfter: strings.TrimSpace(r.Header.Get("Retry-After"))} })
 		})
 	})
 	return iff(err == nil, r, nil), err
@@ -667,7 +721,11 @@ func readConversationSSEState(reader io.Reader, delta strCB, requireText bool, c
 		codeText, codePol := extractErrorValue(ev["error_code"])
 		msgText := strings.TrimSpace(firstMapStr(ev, "message", "detail"))
 		if errText != "" || codeText != "" || evType == "error" || evType == "system_error" {
-			return state, newUpstreamImageError(firstNonEmpty(errText, msgText, codeText, "Upstream stream error"), errPol || codePol || isPolicyCode(msgText))
+			streamErr := newUpstreamImageError(firstNonEmpty(errText, msgText, codeText, "Upstream stream error"), errPol || codePol || isPolicyCode(msgText))
+			if !requireText {
+				return state, webSSEError(streamErr, ev)
+			}
+			return state, streamErr
 		}
 		mod := mapVal(ev["moderation_response"])
 		when(mod["blocked"] == true || (evType == "moderation" && ev["blocked"] == true), func() { modBlocked = true }, func() {
@@ -694,6 +752,9 @@ func readConversationSSEState(reader io.Reader, delta strCB, requireText bool, c
 			})
 			state.ToolInvoked = state.ToolInvoked || messageInvokesImageTool(rawMsg)
 			if msgErr := structuredMessageError(rawMsg); msgErr != nil {
+				if !requireText {
+					return state, webSSEError(msgErr, rawMsg)
+				}
 				return state, msgErr
 			}
 			if nfActive = msg == nil && !requireText; msg == nil {
@@ -805,6 +866,42 @@ func isPolicyCode(value string) bool {
 	low := strings.ToLower(strings.TrimSpace(value))
 	return low != "" && low != "<nil>" && slices.ContainsFunc([]string{"content_policy", "safety_policy", "policy_violation", "moderation", "content_filter", "safety_system", "guardrail"}, func(tok string) bool { return strings.Contains(low, tok) })
 }
+func errorStringField(value M, keys ...string) string {
+	for _, key := range keys {
+		if text, ok := value[key].(string); ok && strings.TrimSpace(text) != "" {
+			return strings.TrimSpace(text)
+		}
+	}
+	return ""
+}
+func webSSEError(err *ImageGenerationError, event M) error {
+	if err.PolicyViolation {
+		return err
+	}
+	metadata := mapVal(event["metadata"])
+	var details []string
+	for _, value := range []M{event, metadata} {
+		if value == nil {
+			continue
+		}
+		nested := mapVal(value["error"])
+		for _, field := range []string{
+			errorStringField(value, "error_code", "code"),
+			errorStringField(value, "error"),
+			errorStringField(nested, "code", "error_code", "reason", "type"),
+			errorStringField(value, "message", "detail"),
+			errorStringField(nested, "message", "detail"),
+		} {
+			if field != "" && field != err.Message {
+				details = append(details, field)
+			}
+		}
+	}
+	if len(details) > 0 {
+		return fmt.Errorf("ChatGPT SSE upstream error: %s: %w", strings.Join(details, " "), err)
+	}
+	return fmt.Errorf("ChatGPT SSE upstream error: %w", err)
+}
 func extractErrorValue(raw any) (string, bool) {
 	switch v := raw.(type) {
 	case nil, bool:
@@ -894,18 +991,18 @@ func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
 			continue
 		}
 		if errText, pol := extractErrorValue(ev["error"]); errText != "" {
-			return nil, newCodexImageError(errText, pol)
+			return nil, newCodexImageError(errText, pol, ev)
 		}
 		evType, item, resp = firstMapStr(ev, "type"), mapVal(ev["item"]), mapVal(ev["response"])
 		if strings.Contains(evType, "error") {
 			reason, pol := codexReadableError(ev)
-			return nil, newCodexImageError(firstNonEmpty(reason, evType), pol || isPolicyCode(evType))
+			return nil, newCodexImageError(firstNonEmpty(reason, evType), pol || isPolicyCode(evType), ev)
 		}
 		if (evType) == ("response.output_text.delta") {
 			textOut.WriteString(firstMapStr(ev, "delta"))
 		} else if (evType) == ("response.image_generation_call.failed") {
 			reason, pol := codexReadableError(ev)
-			return nil, cmp.Or(codexItemError(item, ev), newCodexImageError(firstNonEmpty(reason, "image generation call failed"), pol))
+			return nil, cmp.Or(codexItemError(item, ev), newCodexImageError(firstNonEmpty(reason, "image generation call failed"), pol, ev))
 		} else if (evType) == ("response.output_item.done") {
 			d, ok := decodeCodexImageItem(item)
 			if ok {
@@ -917,9 +1014,20 @@ func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
 			}
 			t := codexMessageItemText(item)
 			when(t != "" && textOut.Len() == 0, func() { textOut.WriteString(t) })
-		} else if (evType) == ("response.failed") || (evType) == ("response.cancelled") {
+		} else if (evType) == ("response.failed") || (evType) == ("response.cancelled") || (evType) == ("response.incomplete") {
+			if resp == nil {
+				resp = ev
+			}
+			if evType == "response.incomplete" {
+				out, _ := resp["output"].([]any)
+				for _, rawItem := range out {
+					if d, ok := decodeCodexImageItem(mapVal(rawItem)); ok {
+						return d, nil
+					}
+				}
+			}
 			return nil, codexResponseFailure(resp, textOut.String(), evType)
-		} else if (evType) == ("response.incomplete") || (evType) == ("response.completed") {
+		} else if (evType) == ("response.completed") {
 			out, _ := resp["output"].([]any)
 			refusal := ""
 			for _, rawItem := range out {
@@ -928,38 +1036,58 @@ func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
 				if ok {
 					return d, nil
 				}
-				if evType == "response.completed" {
-					err := codexItemError(it, nil)
-					if err != nil {
-						return nil, err
-					}
-					refusal = cmp.Or(codexMessageItemText(it), refusal)
+				err := codexItemError(it, nil)
+				if err != nil {
+					return nil, err
 				}
+				refusal = cmp.Or(codexMessageItemText(it), refusal)
 			}
 			return nil, codexResponseFailure(resp, firstNonEmpty(refusal, textOut.String()), evType)
 		}
 	}
 	t := strings.TrimSpace(textOut.String())
-	return nil, cmp.Or(sc.Err(), iff(t != "", error(newCodexImageError(t, false)), errors.New("No image result found in response")))
+	return nil, cmp.Or(sc.Err(), iff(t != "", error(newCodexImageError(t, false, nil)), errors.New("No image result found in response")))
 }
-func newCodexImageError(reason string, pol bool) *ImageGenerationError {
-	config.Steps(func() { reason = strings.TrimSpace(reason); pol = pol || IsContentPolicyMessage(reason) }, func() { reason = cmp.Or(reason, "Codex 图片生成失败") })
+func parseCodexStreamError(value M) *CodexStreamError {
+	for _, key := range []string{"error", "incomplete_details", "status_details"} {
+		if nested, ok := value[key].(M); ok && len(nested) != 0 {
+			return parseCodexStreamError(nested)
+		}
+	}
+	resetsAt, _ := value["resets_at"].(float64)
+	resetsIn, _ := value["resets_in_seconds"].(float64)
+	if resetsIn == 0 {
+		resetsIn, _ = value["clears_in"].(float64)
+	}
+	return &CodexStreamError{
+		Code:            errorStringField(value, "code", "reason", "type"),
+		Message:         errorStringField(value, "message", "detail"),
+		ResetsAt:        int64(resetsAt),
+		ResetsInSeconds: int(resetsIn),
+	}
+}
+func newCodexImageError(reason string, pol bool, fields M) *ImageGenerationError {
+	reason = strings.TrimSpace(reason)
+	streamErr := parseCodexStreamError(fields)
+	streamErr.Message = firstNonEmpty(streamErr.Message, reason)
+	pol = pol || isPolicyCode(streamErr.Code) || IsContentPolicyMessage(reason)
+	reason = cmp.Or(reason, "Codex 图片生成失败")
 	when(!strings.HasPrefix(reason, "Codex 图片生成失败") && !pol, func() { reason = "Codex 图片生成失败: " + reason })
-	return &ImageGenerationError{Message: reason, PolicyViolation: pol}
+	return &ImageGenerationError{Message: reason, PolicyViolation: pol, cause: streamErr}
 }
 func codexItemError(item, fallback M) *ImageGenerationError {
 	if errText, pol := extractErrorValue(mapVal(item)["error"]); errText != "" {
-		return newCodexImageError(errText, pol)
+		return newCodexImageError(errText, pol, item)
 	}
 	kind := firstMapStr(item, "type")
 	st := strings.ToLower(strings.TrimSpace(firstMapStr(item, "status")))
 	if (kind == "image_generation_call" || kind == "image_generation") && (st == "failed" || st == "cancelled" || st == "incomplete") {
 		reason, pol := codexReadableError(item)
 		r := firstNonEmpty(reason, "image generation call "+st)
-		return newCodexImageError(r, pol || isPolicyCode(r))
+		return newCodexImageError(r, pol || isPolicyCode(r), item)
 	}
 	reason, pol := codexReadableError(fallback)
-	return iff(reason != "", newCodexImageError(reason, pol), nil)
+	return iff(reason != "", newCodexImageError(reason, pol, fallback), nil)
 }
 func codexReadableError(v M) (string, bool) {
 	return config.Lazy2(v == nil, func() (string, bool) { return "", false }, func() (string, bool) {
@@ -993,12 +1121,21 @@ func codexMessageItemText(item M) string {
 	return strings.TrimSpace(out.String())
 }
 func codexResponseFailure(resp M, fallbackText, evType string) *ImageGenerationError {
-	errText, pol := extractErrorValue(mapVal(resp)["error"])
-	return config.Lazy1(errText != "", func() *ImageGenerationError { return newCodexImageError(errText, pol) }, func() *ImageGenerationError {
-		reason := strings.TrimSpace(firstMapStr(mapVal(mapVal(resp)["incomplete_details"]), "reason"))
-		fb := firstNonEmpty(fallbackText, iff(evType == "response.completed", "No image result found in response", "upstream "+evType))
-		return iff(reason != "", newCodexImageError(firstNonEmpty(fallbackText, "response incomplete ("+reason+")"), isPolicyCode(reason) || IsContentPolicyMessage(fallbackText)), newCodexImageError(fb, false))
-	})
+	if resp != nil {
+		if errText, pol := extractErrorValue(resp["error"]); errText != "" {
+			return newCodexImageError(errText, pol, resp)
+		}
+		if details := mapVal(resp["incomplete_details"]); details != nil {
+			if reason := strings.TrimSpace(firstMapStr(details, "reason")); reason != "" {
+				return newCodexImageError(firstNonEmpty(fallbackText, "response incomplete ("+reason+")"), isPolicyCode(reason) || IsContentPolicyMessage(fallbackText), details)
+			}
+		}
+		if reason, pol := codexReadableError(resp); reason != "" {
+			return newCodexImageError(reason, pol, resp)
+		}
+	}
+	fb := firstNonEmpty(fallbackText, iff(evType == "response.completed", "No image result found in response", "upstream "+evType))
+	return newCodexImageError(fb, false, resp)
 }
 func decodeCodexImageItem(item M) ([]byte, bool) {
 	return config.Lazy2(item == nil || (item["type"] != "image_generation_call" && item["type"] != "image_generation"), func() ([]byte, bool) { return nil, false }, func() ([]byte, bool) {

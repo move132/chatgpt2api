@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -393,5 +394,14 @@ func TestConcurrentSettingsSnapshots(t *testing.T) {
 		if _, err := cfg.Update(map[string]any{"base_url": value, "proxy": value, "sensitive_words": []string{"Needle"}, "sensitive_words_enabled": i%2 == 0, "sensitive_word_match_mode": "exact"}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestErrStrNilAndNonNil(t *testing.T) {
+	if got := ErrStr(nil); got != "" {
+		t.Fatalf("ErrStr(nil) = %q, want empty string", got)
+	}
+	if got := ErrStr(errors.New("boom")); got != "boom" {
+		t.Fatalf("ErrStr(boom) = %q, want boom", got)
 	}
 }

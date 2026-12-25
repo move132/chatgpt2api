@@ -18,6 +18,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net"
@@ -69,8 +70,9 @@ type (
 	Log            = repository.Log
 	imageReference struct{ Value, Name, MIME string }
 	AIHandler      struct {
-		service *service.AIService
-		logs    *service.LogService
+		service  *service.AIService
+		logs     *service.LogService
+		resolver *localImageResolver
 	}
 	httpErr struct {
 		code int
@@ -127,7 +129,11 @@ func intQuery(v string, a int) int                            { n, e := strconv.
 func writeError(c *ctx, st int, err error)                    { c.JSON(st, H{"detail": H{"error": err.Error()}}) }
 func abortErr(c *ctx, a int, b string)                        { c.AbortWithStatusJSON(a, H{"detail": H{"error": b}}) }
 func NewAIHandler(a *service.AIService, l *service.LogService) *AIHandler {
-	return &AIHandler{a, l}
+	return &AIHandler{service: a, logs: l}
+}
+func (h *AIHandler) WithUploads(uploads *service.UploadService, images *service.ImageService, cfg *config.Config) *AIHandler {
+	h.resolver = newLocalImageResolver(uploads, images, cfg)
+	return h
 }
 func identity(c *ctx) service.Identity {
 	v, _ := c.Get("identity")
@@ -152,10 +158,13 @@ func convJSON(it Conv) H {
 	return H{"id": it.ID, "title": it.Title, "type": it.Type, "model": it.Model, "messages": it.Messages, "extra": it.Extra, "created_at": it.CreatedAt, "updated_at": it.UpdatedAt}
 }
 func apiKeyJSON(it Key) H {
-	return H{"id": it.ID, "name": it.Name, "role": it.Role, "key": it.Key, "plan": splitNonEmpty(it.Plan), "route": splitNonEmpty(it.Route), "enabled": it.Enabled, "created_at": it.CreatedAt, "last_used_at": it.LastUsedAt}
+	return H{"id": it.ID, "name": it.Name, "role": it.Role, "key": it.Key, "plan": service.SplitPlans(it.Plan), "route": service.SplitRoutes(it.Route), "enabled": it.Enabled, "created_at": it.CreatedAt, "last_used_at": it.LastUsedAt}
 }
 func addAccsH(c *ctx, s *Hub, b []Acc) (any, error) {
 	a, sk, rf, fl, e := s.Accounts.Add(cReq(c), b)
+	if errors.Is(e, service.ErrInvalidAccountStatus) {
+		return nil, badReq(e.Error())
+	}
 	return H{"added": a, "skipped": sk, "refreshed": rf, "errors": fl}, e
 }
 func submitTaskH(c *ctx, s *Hub, req service.ImageRequest, hid, tid *int64, kind string) (any, error) {
@@ -163,10 +172,29 @@ func submitTaskH(c *ctx, s *Hub, req service.ImageRequest, hid, tid *int64, kind
 	return taskResponse(it), e
 }
 func replyJSON(c *ctx, val any, err error) {
-	var he, rev, isHE, isRev, _v0, _v1 = httpErr{}, (*service.ReviewError)(nil), false, false, (func())(nil), (func())(nil)
-	isHE, isRev = errors.As(err, &he), errors.As(err, &rev) && rev.Status != 0
-	code := iff(isHE, he.code, iff(errors.Is(err, service.ErrTooManyTasks), 429, iff(isRev, rev.Status, iff(errors.Is(err, repository.ErrNotFound), 404, 500))))
-	steps(func() { _v0 = func() { c.JSON(200, val) } }, func() { _v1 = func() { writeError(c, code, iff[error](isHE, he, iff[error](isRev, rev, err))) } }, func() { ifelse(err == nil, _v0, _v1) })
+	if err == nil {
+		c.JSON(200, val)
+		return
+	}
+	var he httpErr
+	if errors.As(err, &he) {
+		writeError(c, he.code, he)
+		return
+	}
+	if errors.Is(err, service.ErrTooManyTasks) {
+		writeError(c, 429, err)
+		return
+	}
+	var rev *service.ReviewError
+	if errors.As(err, &rev) && rev.Status != 0 {
+		writeError(c, rev.Status, rev)
+		return
+	}
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(c, 404, err)
+		return
+	}
+	writeError(c, 500, err)
 }
 func jh(s *Hub, g gin.IRoutes, m, p string, fns ...func(*hc)) {
 	g.Handle(m, p, func(c *ctx) {
@@ -177,7 +205,7 @@ func jh(s *Hub, g gin.IRoutes, m, p string, fns ...func(*hc)) {
 func jb[T any](s *Hub, g gin.IRoutes, m, p, msg string, code int, allowEOF bool, fns ...func(*hc, *T)) {
 	jh(s, g, m, p, func(h *hc) {
 		var e, _v0, b = error(nil), false, *new(T)
-		steps(func() { e = h.ShouldBindJSON(&b); _v0 = e != nil && (!allowEOF || !errors.Is(e, io.EOF)) }, func() { h.err = codeErr(_v0, code, cmp.Or(msg, lazy(e != nil, e.Error, ""))) }, func() { each(fns, func(fn func(*hc, *T)) { when(h.err == nil, func() { fn(h, &b) }) }) })
+		steps(func() { e = h.ShouldBindJSON(&b); _v0 = e != nil && (!allowEOF || !errors.Is(e, io.EOF)) }, func() { h.err = codeErr(_v0, code, cmp.Or(msg, lazy(e != nil, func() string { return e.Error() }, ""))) }, func() { each(fns, func(fn func(*hc, *T)) { when(h.err == nil, func() { fn(h, &b) }) }) })
 	})
 }
 func loadID[T any](h *hc, msg string) (it T) {
@@ -203,9 +231,10 @@ func listSaved[T any](h *hc, lk, ok string, one *T, err error, fn func(T) H) {
 }
 func usersResp(h *hc, one *Key, err error) {
 	var it []Key
+	var plans []string
 	h.err = err
-	run(&h.err, func() { it, h.err = repository.All[Key](h.db().Where("role = ?", "user").Order("created_at")) }, func() {
-		r := H{"items": mapList(it, apiKeyJSON)}
+	run(&h.err, func() { it, h.err = repository.All[Key](h.db().Where("role = ?", "user").Order("created_at")) }, func() { plans, h.err = h.s.AvailablePlans(h.rc(), it) }, func() {
+		r := H{"items": mapList(it, apiKeyJSON), "plans": plans}
 		steps(func() { when(one != nil, func() { r["item"] = apiKeyJSON(*one) }); h.out = r })
 	})
 }
@@ -367,32 +396,37 @@ func Register(engine *gin.Engine, s *Hub) {
 		steps(func() { pr = strOr((*b)["prompt"], ""); n, ok = parseIntCount((*b)["n"]) }, func() { _v0 = reqErr(pr == "" || !ok, "请填写图片描述") }, func() { h.err = cmp.Or(_v0, reqErr(n < 1 || n > 4, "n must be between 1 and 4")) }, func() { req = service.ImageRequest{}; req.Prompt = pr; req.Model = strOr((*b)["model"], "") }, func() { req.Count = n; req.Size = strOr((*b)["size"], "") }, func() { req.Quality = strOr((*b)["quality"], "auto"); req.ResponseFormat = "url" }, func() { req.BaseURL = requestBaseURL(h.ctx) })
 		when(h.err == nil, func() { _v8 = floatI64Ptr((*b)["history_id"]); _v9 = floatI64Ptr((*b)["turn_id"]) }, func() { h.out, h.err = submitTaskH(h.ctx, s, req, _v8, _v9, "image_generation") })
 	})
+	localResolver := newLocalImageResolver(s.Uploads, s.Images, s.Config)
+	if s.Uploads != nil {
+		api.POST("/uploads", handleUploadPost(s.Uploads))
+		api.GET("/uploads/*name", handleUploadGet(s.Uploads))
+	}
 	jh(s, api, "POST", "/tasks/image-edit", func(h *hc) {
-		req, e := parseImageRequest(h.ctx)
+		req, e := parseImageRequestWithResolver(h.ctx, localResolver)
 		req.ResponseFormat, h.err = "url", reqErr(e != nil || len(req.Images) == 0, cmp.Or(e, errors.New("image file or image_url is required")).Error())
 		when(h.err == nil, func() { h.out, h.err = submitTaskH(h.ctx, s, req, req.HistoryID, req.TurnID, "image_edit") })
 	})
 	jh(s, admin, "GET", "/accounts", func(h *hc) {
-		var p, sz, q, total, items, types, paged, _v0, _v1, _v2 = 0, 0, "", int64(0), ([]Acc)(nil), ([]string)(nil), (*gorm.DB)(nil), "", ([][2]string)(nil), (func([2]string))(nil)
-		steps(func() { p = intQuery(h.Query("page"), 1); sz = intQuery(h.Query("page_size"), 10) }, func() { q = h.Query("query") })
-		db := h.db().Model(&Acc{})
-		when(q != "", func() { _v0 = "email " + iff(h.s.Repo.Dialect() == "postgres", "ILIKE", "LIKE") + " ?" }, func() { db = db.Where(_v0, "%"+q+"%") })
-		steps(func() { _v1 = [][2]string{{"type", h.Query("type")}, {"status", h.Query("status")}} }, func() { _v2 = func(f [2]string) { when(f[1] != "", func() { db = db.Where(f[0]+" = ?", f[1]) }) } }, func() { each(_v1, _v2); types, paged = []string{}, db.Order("id").Offset((p-1)*sz).Limit(sz) })
-		run(&h.err, func() { h.err = db.Count(&total).Error }, func() { items, h.err = repository.All[Acc](paged) }, func() { h.err = h.db().Model(&Acc{}).Distinct().Order("type").Pluck("type", &types).Error })
-		h.out = H{"items": items, "total": total, "page": p, "page_size": sz, "types": types}
+		p, sz := intQuery(h.Query("page"), 1), intQuery(h.Query("page_size"), 10)
+		items, total, types, err := s.Accounts.List(h.rc(), p, sz, h.Query("query"), h.Query("type"), h.Query("status"))
+		if err != nil {
+			h.err = err
+			return
+		}
+		view := makeAccountView(s.Accounts)
+		h.out = H{"items": view.responses(items), "total": total, "page": p, "page_size": sz, "types": types, "scheduling_mode": view.mode}
 	})
 	jh(s, admin, "GET", "/accounts/summary", func(h *hc) {
-		var rows []struct {
-			Status          string
-			Count, QuotaSum int64
+		res, err := s.Accounts.Summary(h.rc())
+		if err != nil {
+			h.err = err
+			return
 		}
-		var inf int64
-		h.err = cmp.Or(h.db().Model(&Acc{}).Select("status, count(*) AS count, coalesce(sum(remaining), 0) AS quota_sum").Group("status").Scan(&rows).Error, h.db().Model(&Acc{}).Select("coalesce(sum(image_inflight), 0)").Scan(&inf).Error)
-		out, keys := map[string]int64{"total": 0, "active": 0, "limited": 0, "abnormal": 0, "disabled": 0, "quota": 0, "inflight": inf}, MS{"正常": "active", "限流": "limited", "异常": "abnormal", "禁用": "disabled"}
-		for _, r := range rows {
-			steps(func() { out["total"] += r.Count; setIf(out, keys[r.Status], r.Count, keys[r.Status] != "") }, func() { setIf(out, "quota", r.QuotaSum, r.Status == "正常") })
+		payload := H{"scheduling_mode": makeAccountView(s.Accounts).mode}
+		for k, v := range res {
+			payload[k] = v
 		}
-		h.out = out
+		h.out = payload
 	})
 	jb(s, admin, "POST", "/accounts", "账号数据格式不正确", 400, false, func(h *hc, b *[]Acc) {
 		h.err = reqErr(slices.ContainsFunc(*b, func(a Acc) bool { return strings.TrimSpace(a.AccessToken) == "" }), "账号数据格式不正确")
@@ -403,11 +437,112 @@ func Register(engine *gin.Engine, s *Hub) {
 		h.out, h.err = removedH(s.Accounts.Delete(h.rc(), (*b)["tokens"]))
 	})
 	jb(s, admin, "POST", "/accounts/update", "请选择要修改的账号", 400, false, func(h *hc, b *M) {
-		var tok, vals, f, okF, _v0, _v1, _v2 = "", M(nil), float64(0), false, ([]string)(nil), error(nil), error(nil)
-		steps(func() { tok, vals = strOr((*b)["access_token"], ""), M{} }, func() { _v0 = []string{"type", "status", "proxy"} }, func() { each(_v0, func(k string) { v, ok := (*b)[k].(string); setIf(vals, k, any(v), ok) }) }, func() { f, okF = (*b)["quota"].(float64); setIf(vals, "quota", any(int(f)), okF) }, func() { _v1 = reqErr(tok == "", "请选择要修改的账号") }, func() { _v2 = reqErr(len(vals) == 0, "还没有检测到改动，请修改后再保存") }, func() { h.err = cmp.Or(_v1, _v2) })
-		run(&h.err, func() { h.acc, h.err = s.Accounts.Update(h.rc(), tok, vals) }, func() { h.acc, h.err = notFoundAs(h.acc, h.err, "账号不存在"); h.out = H{"item": h.acc} })
+		tok, vals := strOr((*b)["access_token"], ""), M{}
+		each([]string{"type", "status", "proxy"}, func(k string) { v, ok := (*b)[k].(string); setIf(vals, k, any(v), ok) })
+		if rawQ, hasQ := (*b)["quota"]; hasQ && rawQ != nil {
+			f, okF := rawQ.(float64)
+			if !okF || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f > float64(math.MaxInt32) {
+				h.err = badReq("额度必须为非负整数")
+				return
+			}
+			if f < 0 {
+				h.err = badReq("额度不能为负数")
+				return
+			}
+			vals["quota"] = int(f)
+		}
+		h.err = cmp.Or(reqErr(tok == "", "请选择要修改的账号"), reqErr(len(vals) == 0, "还没有检测到改动，请修改后再保存"))
+		run(&h.err, func() {
+			h.acc, h.err = s.Accounts.Update(h.rc(), tok, vals)
+			if errors.Is(h.err, service.ErrInvalidAccountStatus) {
+				h.err = badReq(h.err.Error())
+			}
+		}, func() {
+			h.acc, h.err = notFoundAs(h.acc, h.err, "账号不存在")
+		}, func() {
+			items, _, _, err := s.Accounts.List(h.rc(), 1, 1000000, "", "", "")
+			if err != nil {
+				h.err = err
+				return
+			}
+			view := makeAccountView(s.Accounts)
+			h.out = H{"item": view.response(h.acc), "items": view.responses(items)}
+		})
 	})
-	jb(s, admin, "POST", "/accounts/quota/refresh", "请选择要查询额度的账号", 400, false, func(h *hc, b *MS) { h.err = reqErr((*b)["access_token"] == "", "请选择要查询额度的账号") }, func(h *hc, b *MS) { h.acc, h.err = s.Accounts.RefreshQuota(h.rc(), (*b)["access_token"]) }, func(h *hc, _ *MS) { h.acc, h.err = notFoundAs(h.acc, h.err, "账号不存在") }, func(h *hc, _ *MS) { h.out = H{"item": h.acc} })
+	jb(s, admin, "POST", "/accounts/quota/refresh", "请选择要查询额度的账号", 400, false, func(h *hc, b *MS) { h.err = reqErr((*b)["access_token"] == "", "请选择要查询额度的账号") }, func(h *hc, b *MS) { h.acc, h.err = s.Accounts.RefreshQuota(h.rc(), (*b)["access_token"]) }, func(h *hc, _ *MS) { h.acc, h.err = notFoundAs(h.acc, h.err, "账号不存在") }, func(h *hc, _ *MS) { h.out = H{"item": makeAccountView(s.Accounts).response(h.acc)} })
+	jb(s, admin, "POST", "/accounts/cooldown/clear", "请选择要解除冷却的账号", 400, false, func(h *hc, b *MS) { h.err = reqErr(strings.TrimSpace((*b)["access_token"]) == "", "请选择要解除冷却的账号") }, func(h *hc, b *MS) {
+		item, err := s.Accounts.ClearCooldown(h.rc(), strings.TrimSpace((*b)["access_token"]))
+		if errors.Is(err, service.ErrDynamicSchedulingDisabled) {
+			h.err = badReq(err.Error())
+			return
+		}
+		item, err = notFoundAs(item, err, "账号不存在")
+		if err != nil {
+			h.err = err
+			return
+		}
+		h.out = H{"item": makeAccountView(s.Accounts).response(item)}
+	})
+	jb(s, admin, "POST", "/accounts/memory/query", "请选择要查询记忆状态的账号", 400, false, func(h *hc, b *MS) { h.err = reqErr(strings.TrimSpace((*b)["access_token"]) == "", "请选择要查询记忆状态的账号") }, func(h *hc, b *MS) {
+		settings, item, err := s.Accounts.QueryMemory(h.rc(), strings.TrimSpace((*b)["access_token"]))
+		if errors.Is(err, repository.ErrNotFound) {
+			h.err = httpErr{404, "账号不存在"}
+			return
+		}
+		if err != nil {
+			h.err = accountActionError(err)
+			return
+		}
+		resp := H{"memory_enabled": settings.MemoryEnabled, "item": makeAccountView(s.Accounts).response(item)}
+		if settings.MemoryOptedOut != nil {
+			resp["memory_opted_out"] = *settings.MemoryOptedOut
+		}
+		h.out = resp
+	})
+	admin.POST("/accounts/memory/update", func(c *ctx) {
+		var body struct {
+			AccessToken string `json:"access_token" binding:"required"`
+			Enabled     *bool  `json:"enabled"`
+		}
+		if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.AccessToken) == "" {
+			writeError(c, 400, errors.New("请选择要调整记忆开关的账号"))
+			return
+		}
+		if body.Enabled == nil {
+			writeError(c, 400, errors.New("请指定要设置的记忆开关状态"))
+			return
+		}
+		settings, item, err := s.Accounts.SetMemoryEnabled(cReq(c), strings.TrimSpace(body.AccessToken), *body.Enabled)
+		if errors.Is(err, service.ErrMemoryStateMismatch) {
+			c.JSON(502, H{"detail": H{"error": err.Error(), "memory_enabled": settings.MemoryEnabled, "memory_opted_out": settings.MemoryOptedOut}})
+			return
+		}
+		if errors.Is(err, repository.ErrNotFound) {
+			writeError(c, 404, errors.New("账号不存在"))
+			return
+		}
+		if err != nil {
+			writeError(c, 500, accountActionError(err))
+			return
+		}
+		resp := H{"memory_enabled": settings.MemoryEnabled, "item": makeAccountView(s.Accounts).response(item)}
+		if settings.MemoryOptedOut != nil {
+			resp["memory_opted_out"] = *settings.MemoryOptedOut
+		}
+		c.JSON(200, resp)
+	})
+	jb(s, admin, "POST", "/accounts/conversations/clear", "请选择要清空聊天记录的账号", 400, false, func(h *hc, b *MS) { h.err = reqErr(strings.TrimSpace((*b)["access_token"]) == "", "请选择要清空聊天记录的账号") }, func(h *hc, b *MS) {
+		item, err := s.Accounts.ClearConversations(h.rc(), strings.TrimSpace((*b)["access_token"]))
+		if errors.Is(err, repository.ErrNotFound) {
+			h.err = httpErr{404, "账号不存在"}
+			return
+		}
+		if err != nil {
+			h.err = accountActionError(err)
+			return
+		}
+		h.out = H{"cleared": true, "item": makeAccountView(s.Accounts).response(item)}
+	})
 	steps(func() { _v75 = func() { _v54 = "/accounts/oauth/start" } }, func() { _v76 = func() { _v55 = func(h *hc, b *MS) { h.out = s.OAuthStart((*b)["email_hint"]) } } }, func() { steps(_v75, _v76, func() { jb(s, admin, "POST", _v54, "", 400, true, _v55) }) })
 	jb(s, admin, "POST", "/accounts/oauth/finish", "授权信息不完整", 400, false, func(h *hc, b *MS) {
 		h.err = reqErr((*b)["session_id"] == "" || (*b)["callback"] == "", "授权信息不完整")
@@ -433,26 +568,44 @@ func Register(engine *gin.Engine, s *Hub) {
 	steps(func() { _v92 = "/cpa/pools/:id/import" }, func() { wiC("GET", _v92, func(h *hc, it CPA) { h.out = H{"import_job": optJob(it.ImportJob)} }) }, func() { ag("GET", "/sub2api/servers", func(h *hc) { subRes(h, nil, nil) }) })
 	wiS("DELETE", "/sub2api/servers/:id", func(h *hc, it Sub) { subRes(h, nil, h.db().Delete(&Sub{}, "id = ?", it.ID).Error) })
 	steps(func() { _v95 = "/sub2api/servers/:id/import" }, func() { wiS("GET", _v95, func(h *hc, it Sub) { h.out = H{"import_job": optJob(it.ImportJob)} }) }, func() { ag("GET", "/settings", func(h *hc) { h.out = H{"config": s.Config.Public()} }) })
-	jb(s, admin, "POST", "/settings", "设置内容格式不正确", 400, false, func(h *hc, b *M) { r, e := s.Config.Update(*b); h.out, h.err = H{"config": r}, e })
+	jb(s, admin, "POST", "/settings", "设置内容格式不正确", 400, false, func(h *hc, b *M) {
+		r, e := s.Config.Update(*b)
+		if _, changed := (*b)["image_scheduling_mode"]; changed && e == nil && s.AI != nil {
+			if migrateErr := s.AI.PrepareImageScheduling(h.rc()); migrateErr != nil {
+				h.err = errors.New("设置已保存，迁移历史限流账号失败：" + migrateErr.Error())
+				return
+			}
+		}
+		h.out, h.err = H{"config": r}, e
+	})
 	steps(func() { _v98 = func(h *hc, b *MS) { h.out = H{"result": s.Proxy.Test(h.rc(), (*b)["url"])} } }, func() { apS("/proxy/test", false, _v98) })
 	apS("/ai-review/test", true, func(h *hc, b *MS) { h.out = H{"result": s.AI.TestAIReview(h.rc(), (*b)["prompt"])} })
 	steps(func() { _v101 = "/image-storage/test" }, func() { ag("POST", _v101, func(h *hc) { h.out = H{"result": s.Images.TestWebDAV()} }) })
 	ag("POST", "/image-storage/sync", func(h *hc) { r, e := s.Images.Sync(h.rc()); h.out, h.err = H{"result": r}, badWrap(e) })
 	steps(func() { ag("GET", "/images/storage", func(h *hc) { h.out, h.err = s.Images.Stats() }) }, func() { _v104 = "/images/storage/compress" }, func() { ag("POST", _v104, func(h *hc) { h.out, h.err = s.Images.Compress() }) })
 	jb(s, admin, "POST", "/logs/delete", "", 400, false, func(h *hc, b *struct{ IDs []string }) { h.out, h.err = removedH(s.Logs.Delete(h.rc(), b.IDs)) })
-	steps(func() { aih = NewAIHandler(s.AI, s.Logs); v1.POST("/images/generations", aih.images) }, func() { v1.POST("/images/edits", aih.images); v1.POST("/chat/completions", aih.chat) }, func() { v1.POST("/responses", aih.responses); v1.POST("/messages", aih.messages) })
-	jb(s, admin, "POST", "/auth/users", "请输入新的专用密钥", 400, false, func(h *hc, b *M) {
-		var k, pl, o1, rt, o2, e, _v0 = "", ([]string)(nil), false, ([]string)(nil), false, error(nil), false
-		steps(func() { k = strOr((*b)["key"], ""); pl, o1 = strList((*b)["plan"], validPlans) }, func() { rt, o2 = strList((*b)["route"], validRoutes) }, func() { _v0 = k == "" || !o1 || !o2 || len(pl) == 0 || len(rt) == 0 }, func() { e = reqErr(_v0, "请输入新的专用密钥") })
-		run(&e, func() { h.key, e = s.CreateUserKey(h.rc(), strOr((*b)["name"], ""), k, pl, rt); e = badWrap(e) })
-		usersResp(h, &h.key, e)
+	steps(func() { aih = NewAIHandler(s.AI, s.Logs).WithUploads(s.Uploads, s.Images, s.Config); v1.POST("/images/generations", aih.images) }, func() { v1.POST("/images/edits", aih.images); v1.POST("/chat/completions", aih.chat) }, func() { v1.POST("/responses", aih.responses); v1.POST("/messages", aih.messages) })
+	jb(s, admin, "POST", "/auth/users", "请求参数格式不正确", 400, false, func(h *hc, b *struct {
+		Name  string   `json:"name"`
+		Key   string   `json:"key"`
+		Plan  []string `json:"plan"`
+		Route []string `json:"route"`
+	}) {
+		var e error
+		h.key, e = s.CreateUserKey(h.rc(), b.Name, b.Key, b.Plan, b.Route)
+		usersResp(h, &h.key, badWrap(e))
 	})
-	jb(s, admin, "POST", "/auth/users/:keyID", "还没有检测到改动，请修改后再保存", 400, false, func(h *hc, b *M) {
-		var sp, bp, nm, ky, en, pl, o1, rt, o2 = (func(string) *string)(nil), (func(string) *bool)(nil), (*string)(nil), (*string)(nil), (*bool)(nil), ([]string)(nil), false, ([]string)(nil), false
-		steps(func() { sp = func(k string) *string { v, ok := (*b)[k].(string); return iff(ok, &v, nil) } }, func() { bp = func(k string) *bool { v, ok := (*b)[k].(bool); return iff(ok, &v, nil) } }, func() { nm, ky, en = sp("name"), sp("key"), bp("enabled") }, func() { pl, o1 = strList((*b)["plan"], validPlans); rt, o2 = strList((*b)["route"], validRoutes) })
-		e := reqErr(((*b)["plan"] != nil && !o1) || ((*b)["route"] != nil && !o2) || (nm == nil && en == nil && ky == nil && len(pl) == 0 && len(rt) == 0), "还没有检测到改动，请修改后再保存")
+	jb(s, admin, "POST", "/auth/users/:keyID", "请求参数格式不正确", 400, false, func(h *hc, b *struct {
+		Name    *string  `json:"name"`
+		Enabled *bool    `json:"enabled"`
+		Key     *string  `json:"key"`
+		Plan    []string `json:"plan"`
+		Route   []string `json:"route"`
+	}) {
+		e := reqErr(b.Name == nil && b.Enabled == nil && b.Key == nil && b.Plan == nil && b.Route == nil, "还没有检测到改动，请修改后再保存")
 		run(&e, func() {
-			steps(func() { h.key, e = s.UpdateUserKey(h.rc(), h.Param("keyID"), nm, en, ky, pl, rt) }, func() { e = userKeyErr(e) })
+			h.key, e = s.UpdateUserKey(h.rc(), h.Param("keyID"), b.Name, b.Enabled, b.Key, b.Plan, b.Route)
+			e = userKeyErr(e)
 		})
 		usersResp(h, &h.key, e)
 	})
@@ -633,7 +786,7 @@ func (h *AIHandler) chat(c *ctx) {
 		messages = protocol.NormalizeChatMessages(messages)
 	}, func() {
 		var pr, okP, _v0, _v1 = "", false, false, error(nil)
-		steps(func() { pr, okP = body["prompt"].(string); _v0 = len(messages) == 0 && okP }, func() { when(_v0, func() { messages = []M{{"role": "user", "content": pr}} }) }, func() { _v1 = iff(len(messages) == 0, errors.New("messages or prompt is required"), nil) }, func() { err = cmp.Or(_v1, decodeMessageImages(cReq(c), messages)) })
+		steps(func() { pr, okP = body["prompt"].(string); _v0 = len(messages) == 0 && okP }, func() { when(_v0, func() { messages = []M{{"role": "user", "content": pr}} }) }, func() { _v1 = iff(len(messages) == 0, errors.New("messages or prompt is required"), nil) }, func() { err = cmp.Or(_v1, decodeMessageImages(c, messages, h.resolver)) })
 	}, func() { rawMessages = messages; fnTools = hasFunctionTools(body["tools"]) }, func() { stream = body["stream"] == true; _v10 = h.service.PrepareMessages(messages) }, func() { messages = protocol.WithToolPrompt(_v10, body["tools"], body["tool_choice"]) },
 		func() {
 			effort, search = thinkingEffort(body), protocol.WebSearchRequested(body) && !protocol.HasUnsupportedTools(body["tools"], map[string]bool{"web_search": true, "web_search_preview": true, "web_search_preview_2025_03_11": true})
@@ -677,11 +830,17 @@ func (h *AIHandler) responses(c *ctx) {
 	body, err = bindJSONMap(c)
 	ifelse(err != nil, func() { writeError(c, 400, err) }, func() {
 		var _v3, _v5 = service.Identity{}, ""
-		model, isImg = defaultModel(body), hasResponseImageGenerationTool(body)
+		model = defaultModel(body)
+		if h.service != nil && h.service.IsImageModel(model) {
+			logImageJSONRequest(c, body)
+			writeError(c, 400, errors.New("image model is not supported on /v1/responses; use /v1/images/generations or /v1/images/edits instead"))
+			return
+		}
+		isImg = hasResponseImageGenerationTool(body)
 		when(isImg, func() { _v3 = identity(c); _v5 = c.Request.URL.Path }, func() { callLog = h.logs.NewCallLog(_v3, _v5, model, "Responses", "", time.Now()) }, func() { logImageJSONRequest(c, body) })
 		steps(func() { rawMessages = protocol.MessagesFromInput(body["input"], body["instructions"]) }, func() { stream = body["stream"] == true })
 		search := protocol.ResponseSearchRequested(body) && !protocol.HasUnsupportedTools(body["tools"], map[string]bool{"function": true, "image_generation": true, "web_search": true, "web_search_preview": true, "web_search_preview_2025_03_11": true})
-		steps(func() { fnTools, messages = !search && hasFunctionTools(body["tools"]), []M(nil) }, func() { _v8 = func() { err = decodeMessageImages(cReq(c), rawMessages) } }, func() { run(&err, _v8, func() { messages = h.service.PrepareMessages(rawMessages) }) })
+		steps(func() { fnTools, messages = !search && hasFunctionTools(body["tools"]), []M(nil) }, func() { _v8 = func() { err = decodeMessageImages(c, rawMessages, h.resolver) } }, func() { run(&err, _v8, func() { messages = h.service.PrepareMessages(rawMessages) }) })
 		when(err == nil && fnTools, func() { messages = protocol.WithToolPrompt(messages, body["tools"], body["tool_choice"]) })
 		steps(func() { _v12 = search && protocol.SearchQuery(messages) == "" }, func() { _v11 = iff(_v12, errors.New("input text is required for web_search"), nil) }, func() { err = cmp.Or(err, _v11) })
 		ifelse(err != nil, func() { failLog(c, callLog, 400, err) }, func() {
@@ -747,7 +906,18 @@ func (h *AIHandler) responses(c *ctx) {
 }
 func (h *AIHandler) messages(c *ctx) {
 	var body, err, model, rawMessages, messages, fnTools, stream, content, stop, _v4, _v5, _v6 = M(nil), error(nil), "", ([]M)(nil), ([]M)(nil), false, false, ([]any)(nil), "", (func())(nil), (func())(nil), ([]service.M)(nil)
-	steps(func() { body, err = bindJSONMap(c); _v4 = func() { model = strOr(body["model"], "auto") } }, func() { _v5 = func() { messages = protocol.AnthropicMessages(body["messages"], body["system"]) } }, func() { run(&err, _v4, _v5, func() { err = decodeMessageImages(cReq(c), messages) }) })
+	body, err = bindJSONMap(c)
+	if err == nil {
+		model = strOr(body["model"], "auto")
+		if h.service != nil && h.service.IsImageModel(model) {
+			logImageJSONRequest(c, body)
+			writeError(c, 400, errors.New("image model is not supported on /v1/messages; use /v1/images/generations or /v1/images/edits instead"))
+			return
+		}
+		messages = protocol.AnthropicMessages(body["messages"], body["system"])
+		err = decodeMessageImages(c, messages, h.resolver)
+	}
+	_, _ = _v4, _v5
 	ifelse(err != nil, func() { writeError(c, 400, err) }, func() {
 		rawMessages = messages
 		steps(func() { fnTools = hasFunctionTools(body["tools"]); stream = body["stream"] == true }, func() { _v6 = h.service.PrepareMessages(messages) }, func() { messages = protocol.WithToolPrompt(_v6, body["tools"], body["tool_choice"]) })
@@ -806,7 +976,7 @@ func (h *AIHandler) messages(c *ctx) {
 }
 func (h *AIHandler) images(c *ctx) {
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, "", iff(strings.HasSuffix(c.Request.URL.Path, "/edits"), "图生图", "文生图"), "", time.Now())
-	req, err := parseImageRequest(c)
+	req, err := parseImageRequestWithResolver(c, h.resolver)
 	ifelse(err != nil, func() { failLog(c, callLog, 400, err) }, func() {
 		results, ierr := h.service.Images(cReq(c), req, callLog)
 		ifelse(ierr != nil, func() { writeImageError(c, ierr) }, func() {
@@ -820,24 +990,27 @@ func (h *AIHandler) images(c *ctx) {
 		})
 	})
 }
-func (s imgSet) addRefs(rc Ctx, refs []imageReference) (err error) {
+func (s imgSet) addRefs(c *ctx, resolver *localImageResolver, refs []imageReference) (err error) {
 	var img decodedImage
 	each(refs, func(ref imageReference) {
-		run(&err, func() { img, err = decodeImage(rc, ref) }, func() { *s.data, *s.names = append(*s.data, img.Data), append(*s.names, img.Name) }, func() { *s.mimes = append(*s.mimes, img.MIME) })
+		run(&err, func() { img, err = decodeImageForContext(c, ref, resolver) }, func() { *s.data, *s.names = append(*s.data, img.Data), append(*s.names, img.Name) }, func() { *s.mimes = append(*s.mimes, img.MIME) })
 	})
 	return err
 }
-func (s imgSet) readMultipart(rc Ctx, form *multipart.Form, keys []string) (err error) {
+func (s imgSet) readMultipart(c *ctx, resolver *localImageResolver, form *multipart.Form, keys []string) (err error) {
 	each(keys, func(key string) {
 		each(form.File[key], func(hdr *multipart.FileHeader) {
 			var f, d = multipart.File(nil), ([]byte)(nil)
 			run(&err, func() { f, err = hdr.Open() }, func() { d = make([]byte, hdr.Size); _, err = io.ReadFull(f, d); _ = f.Close() }, func() { err = iff(len(d) == 0, errors.New("image file is empty"), nil) }, func() { *s.data, *s.names = append(*s.data, d), append(*s.names, hdr.Filename) }, func() { *s.mimes = append(*s.mimes, cmp.Or(hdr.Header.Get("Content-Type"), http.DetectContentType(d))) })
 		})
-		each(form.Value[key], func(val string) { run(&err, func() { err = s.addRefs(rc, imageReferences(val)) }) })
+		each(form.Value[key], func(val string) { run(&err, func() { err = s.addRefs(c, resolver, imageReferences(val)) }) })
 	})
 	return err
 }
-func parseImageRequest(c *ctx) (res service.ImageRequest, err error) {
+func parseImageRequest(c *ctx) (service.ImageRequest, error) {
+	return parseImageRequestWithResolver(c, nil)
+}
+func parseImageRequestWithResolver(c *ctx, resolver *localImageResolver) (res service.ImageRequest, err error) {
 	var imgs, masks = imgSet{}, imgSet{}
 	steps(func() { res = service.ImageRequest{}; res.Count = 1; res.Quality = "auto" }, func() { res.ResponseFormat = "b64_json"; res.BaseURL = requestBaseURL(c) }, func() { imgs = imgSet{&res.Images, &res.ImageNames, &res.ImageMIMEs} }, func() { masks = imgSet{&res.Masks, &res.MaskNames, &res.MaskMIMEs} })
 	if strings.HasPrefix(c.GetHeader("Content-Type"), "multipart/form-data") {
@@ -850,7 +1023,11 @@ func parseImageRequest(c *ctx) (res service.ImageRequest, err error) {
 		when(strings.HasPrefix(c.Request.URL.Path, "/v1/"), func() {
 			params, files := make(M, len(c.Request.MultipartForm.Value)), []M{}
 			for name, vals := range c.Request.MultipartForm.Value {
-				params[name] = summarizeImageParameter(iff[any](len(vals) == 1, vals[0], vals), name)
+				var raw any = vals
+				if len(vals) == 1 {
+					raw = vals[0]
+				}
+				params[name] = summarizeImageParameter(raw, name)
 			}
 			each(slices.Sorted(maps.Keys(c.Request.MultipartForm.File)), func(field string) {
 				each(c.Request.MultipartForm.File[field], func(hdr *multipart.FileHeader) {
@@ -871,13 +1048,13 @@ func parseImageRequest(c *ctx) (res service.ImageRequest, err error) {
 		}, func() {
 			b, e := strconv.ParseBool(c.DefaultPostForm("stream", "false"))
 			res.Stream, err = b, iff(e != nil, errors.New("stream must be a boolean"), nil)
-		}, func() { err = cmp.Or(parseID("history_id", &res.HistoryID), parseID("turn_id", &res.TurnID)) }, func() { err = imgs.readMultipart(cReq(c), mf, imgKeys) }, func() { err = masks.readMultipart(cReq(c), mf, []string{"mask", "mask[]"}) })
+		}, func() { err = cmp.Or(parseID("history_id", &res.HistoryID), parseID("turn_id", &res.TurnID)) }, func() { err = imgs.readMultipart(c, resolver, mf, imgKeys) }, func() { err = masks.readMultipart(c, resolver, mf, []string{"mask", "mask[]"}) })
 	} else {
 		var body, _v0, _v1, _v2 = M(nil), false, error(nil), error(nil)
 		run(&err, func() { body, err = bindJSONMap(c) }, func() { _v0 = strings.HasPrefix(c.Request.URL.Path, "/v1/") }, func() { when(_v0, func() { logImageJSONRequest(c, body) }) }, func() { res.Prompt, res.Size = strOr(body["prompt"], ""), strOr(body["size"], "") }, func() { res.HistoryID, res.TurnID = floatI64Ptr(body["history_id"]), floatI64Ptr(body["turn_id"]) }, func() { res.Stream, _ = body["stream"].(bool) }, func() { res.Model = strOr(body["model"], res.Model) }, func() { res.Quality = strOr(body["quality"], res.Quality) }, func() { res.ResponseFormat = strOr(body["response_format"], res.ResponseFormat) }, func() {
 			n, ok := parseIntCount(body["n"])
 			res.Count, err = n, iff(!ok, errors.New("n must be an integer"), nil)
-		}, func() { _v1 = imgs.addRefs(cReq(c), imageReferences(body["images"])) }, func() { err = cmp.Or(_v1, imgs.addRefs(cReq(c), imageReferences(body["image"]))) }, func() { _v2 = imgs.addRefs(cReq(c), imageReferences(body["image_url"])) }, func() { err = cmp.Or(_v2, masks.addRefs(cReq(c), imageReferences(body["mask"]))) })
+		}, func() { _v1 = imgs.addRefs(c, resolver, imageReferences(body["images"])) }, func() { err = cmp.Or(_v1, imgs.addRefs(c, resolver, imageReferences(body["image"]))) }, func() { _v2 = imgs.addRefs(c, resolver, imageReferences(body["image_url"])) }, func() { err = cmp.Or(_v2, masks.addRefs(c, resolver, imageReferences(body["mask"]))) })
 	}
 	return res, cmp.Or(err, iff(res.Prompt == "", errors.New("prompt is required"), nil), iff(res.Count < 1 || res.Count > 4, errors.New("n must be between 1 and 4"), nil), iff(strings.HasSuffix(c.Request.URL.Path, "/edits") && len(res.Images) == 0, errors.New("image file or image_url is required"), nil))
 }
@@ -1053,7 +1230,7 @@ func openAIToolCalls(calls []protocol.ToolCall) []H {
 	}
 	return res
 }
-func decodeMessageImages(rc Ctx, messages []M) (err error) {
+func decodeMessageImages(c *ctx, messages []M, resolver *localImageResolver) (err error) {
 	for _, msg := range messages {
 		parts, ok := msg["content"].([]any)
 		for i := 0; ok && err == nil && i < len(parts); i++ {
@@ -1064,7 +1241,7 @@ func decodeMessageImages(rc Ctx, messages []M) (err error) {
 			}
 			steps(func() { src, mt = part["image_url"], strOr(part["mime"], ""); nested, okN = src.(M) }, func() { when(okN, func() { src = nested["url"] }); when(src == nil, func() { src = part["url"] }) }, func() { anth, okA = part["source"].(M) }, func() { when(okA, func() { src, mt = anth["data"], cmp.Or(mt, strOr(anth["media_type"], "")) }) }, func() { val, okS = src.(string) })
 			if okS {
-				img, e := decodeImage(rc, imageReference{val, strOr(part["name"], ""), mt})
+				img, e := decodeImageForContext(c, imageReference{val, strOr(part["name"], ""), mt}, resolver)
 				err = e
 				when(e == nil, func() { parts[i] = M{"type": "image", "data": img.Data, "name": img.Name, "mime": img.MIME} })
 			}
@@ -1103,19 +1280,45 @@ func hasResponseImageGenerationTool(body M) bool {
 	})
 }
 func (h *AIHandler) rejectOnTextReview(c *ctx, messages []M, callLog *service.CallLog) bool {
-	var _v3 = 0
-	var err, revErr, _v0 = error(nil), (*service.ReviewError)(nil), false
-	steps(func() { _v0 = h.service != nil }, func() { when(_v0, func() { err = h.service.ReviewTextMessages(cReq(c), messages, callLog) }) })
-	when(err != nil, func() { _v3 = iff(errors.As(err, &revErr) && revErr.Status != 0, revErr.Status, 400) }, func() { failLog(c, callLog, _v3, err) })
-	return err != nil
+	if h.service == nil {
+		return false
+	}
+	err := h.service.ReviewTextMessages(cReq(c), messages, callLog)
+	if err == nil {
+		return false
+	}
+	status := 400
+	var revErr *service.ReviewError
+	if errors.As(err, &revErr) && revErr != nil && revErr.Status != 0 {
+		status = revErr.Status
+	}
+	failLog(c, callLog, status, err)
+	return true
 }
 func writeImageError(c *ctx, err error) {
-	var status, etype, code, param, imgErr, msg, low, hasLeak, _v0, _v1, _v8 = 0, "", "", any(nil), (*service.ImageError)(nil), "", "", false, ([]string)(nil), (func(string) bool)(nil), H(nil)
-	status, etype, code, param = 502, "server_error", "upstream_error", any(nil)
-	when(errors.As(err, &imgErr), func() { status, etype = cmp.Or(imgErr.Status, status), cmp.Or(imgErr.Type, etype) }, func() { code, param = cmp.Or(imgErr.Code, code), imgErr.Param })
-	steps(func() { msg, low = err.Error(), strings.ToLower(err.Error()) }, func() { _v0 = []string{"backend-api/", "status=", "body=", "chatgpt.com", "upstreamhttperror"} }, func() { _v1 = func(s string) bool { return strings.Contains(low, s) } }, func() { hasLeak = slices.ContainsFunc(_v0, _v1) })
-	msg = iff(code == "upstream_prepare_rejected", "The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later.", iff(hasLeak, "The image generation request failed. Please try again later.", msg))
-	steps(func() { _v8 = H{"error": H{"message": msg, "type": etype, "param": param, "code": code}} }, func() { c.JSON(status, _v8) })
+	status, etype, code, param, retryAfter := 502, "server_error", "upstream_error", any(nil), 0
+	var imgErr *service.ImageError
+	if errors.As(err, &imgErr) {
+		status, etype = cmp.Or(imgErr.Status, status), cmp.Or(imgErr.Type, etype)
+		code, param, retryAfter = cmp.Or(imgErr.Code, code), imgErr.Param, imgErr.RetryAfter
+	}
+	if retryAfter > 0 {
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
+	}
+	msg, low := err.Error(), strings.ToLower(err.Error())
+	hasLeak := slices.ContainsFunc([]string{"backend-api/", "status=", "body=", "chatgpt.com", "upstreamhttperror"}, func(s string) bool { return strings.Contains(low, s) })
+	if code == "upstream_prepare_rejected" {
+		msg = "The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later."
+	} else if hasLeak {
+		if code == "insufficient_quota" {
+			msg = "no available image quota"
+		} else if code == "rate_limit_exceeded" {
+			msg = "The upstream image service is rate limited. Please retry later."
+		} else {
+			msg = "The image generation request failed. Please try again later."
+		}
+	}
+	c.JSON(status, H{"error": H{"message": msg, "type": etype, "param": param, "code": code}})
 }
 func privateImageField(name string) bool {
 	k := imageFieldNormalizer.Replace(strings.ToLower(strings.TrimSpace(name)))

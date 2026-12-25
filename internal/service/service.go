@@ -167,6 +167,7 @@ type (
 		Status                                   int
 		Type, Code, ConversationID, AccountEmail string
 		Param                                    any
+		RetryAfter                               int
 	}
 	ReviewImage struct {
 		Data []byte
@@ -182,8 +183,14 @@ type (
 		url  string
 	}
 	AccountService struct {
-		repo  *repository.Repository
-		proxy *ProxyService
+		repo           *repository.Repository
+		proxy          *ProxyService
+		backendBaseURL string
+		oauthBaseURL   string
+		schedulingMu   sync.RWMutex
+		planSyncAfter  atomic.Int64
+		locksMu        sync.Mutex
+		locks          map[string]*sync.Mutex
 	}
 	ImageService struct {
 		repo     *repository.Repository
@@ -276,6 +283,7 @@ type (
 		Proxy                             *ProxyService
 		Accounts                          *AccountService
 		Images                            *ImageService
+		Uploads                           *UploadService
 		Logs                              *LogService
 		Catalog                           *CatalogService
 		AI                                *AIService
@@ -371,7 +379,7 @@ func doHTTP(ctx Ctx, cl *http.Client, method, target string, hdrs http.Header, b
 func NewHub(cfg *Cfg, repo *Repo) *Hub {
 	var proxy, images, logs, accounts, catalog, ai = (*ProxyService)(nil), (*ImageService)(nil), (*LogService)(nil), (*AccountService)(nil), (*CatalogService)(nil), (*AIService)(nil)
 	config.Steps(func() { proxy = NewProxyService(cfg); images = NewImageService(repo, cfg) }, func() { logs = NewLogService(repo); accounts = NewAccountService(repo, proxy) }, func() { catalog = NewCatalogService(accounts, proxy, cfg) }, func() { ai = NewAIService(accounts, catalog, images, logs, proxy, cfg) })
-	return &Hub{Config: cfg, Repo: repo, Proxy: proxy, Accounts: accounts, Images: images, Logs: logs, Catalog: catalog, AI: ai, Tasks: NewTaskService(repo, ai, cfg), keys: map[string]cachedKey{}, oauth: map[string][2]string{}, oauthAt: map[string]time.Time{}, activeImports: map[string]bool{}, callsCache: map[string]M{}, callsAt: map[string]time.Time{}}
+	return &Hub{Config: cfg, Repo: repo, Proxy: proxy, Accounts: accounts, Images: images, Uploads: NewUploadService(cfg), Logs: logs, Catalog: catalog, AI: ai, Tasks: NewTaskService(repo, ai, cfg), keys: map[string]cachedKey{}, oauth: map[string][2]string{}, oauthAt: map[string]time.Time{}, activeImports: map[string]bool{}, callsCache: map[string]M{}, callsAt: map[string]time.Time{}}
 }
 func runLoop(ctx Ctx, getDur func() time.Duration, fn func()) {
 	go func() {
@@ -395,37 +403,16 @@ func (h *Hub) Start(ctx Ctx) {
 	config.Steps(func() { now, stamp = time.Now().UTC(), time.Now().UTC().Format(time.RFC3339) }, func() { upd = M{"import_status": "failed", "import_updated_at": stamp} }, func() { st = []string{"pending", "running"} })
 	each([]any{&CPA{}, &Sub{}}, func(m any) { _ = h.Repo.DB(ctx).Model(m).Where("import_status IN ?", st).Updates(upd).Error })
 	config.Steps(func() { tUpd = M{}; tUpd["status"] = "error" }, func() { tUpd["error"] = "服务已重启，未完成的任务已中断"; tUpd["updated_at"] = now }, func() { tUpd["ended_at"] = now })
-	errs := []error{h.Repo.FailRunningLogs(ctx, now), h.Repo.DB(ctx).Model(&Task{}).Where("status IN ?", []string{"queued", "running"}).Updates(tUpd).Error, h.Repo.DB(ctx).Model(&Acc{}).Where("image_inflight > 0").Update("image_inflight", 0).Error}
+	errs := []error{h.Repo.FailRunningLogs(ctx, now), h.Repo.DB(ctx).Model(&Task{}).Where("status IN ?", []string{"queued", "running"}).Updates(tUpd).Error, h.Repo.ResetAccountImageInflight(ctx), h.Accounts.PrepareImageScheduling(ctx)}
 	each(errs, func(e error) { do(e != nil, func() { log.Printf("startup recovery warning: %v", e) }) })
 	runLoop(ctx, func() time.Duration {
 		return time.Duration(max(1, h.Config.Snapshot().Account.RefreshIntervalMinute)) * time.Minute
 	}, func() {
-		var items, err, rnow, expiring, checks, keepalive, _v2 = ([]Acc)(nil), error(nil), time.Time{}, (map[string]bool)(nil), ([]string)(nil), ([]Acc)(nil), (func(int, int) bool)(nil)
-		items, err = repository.All[Acc](h.Accounts.repo.DB(ctx).Order("id"))
-		alt(err != nil, func() {}, func() {
-			anchor := func(it Acc) time.Time {
-				t := lazy(it.LastRefreshAt != nil, func() time.Time { return fileTime(*it.LastRefreshAt) }, time.Time{})
-				iat, _ := tokenClaims(it.AccessToken)["iat"].(float64)
-				return lazy(!t.IsZero(), func() time.Time { return t }, lazy(iat > 0, func() time.Time { return time.Unix(int64(iat), 0) }, fileTime(it.CreatedAt)))
-			}
-			config.Steps(func() { rnow = time.Now().UTC(); expiring = map[string]bool{}; checks = []string(nil) }, func() { keepalive = []Acc(nil) })
-			for _, it := range items {
-				if it.Status == "正常" || it.Status == "限流" {
-					var exp, _v0, _v1 = float64(0), "", false
-					config.Steps(func() { checks = append(checks, it.AccessToken) }, func() { exp, _ = tokenClaims(it.AccessToken)["exp"].(float64); _v0 = it.AccessToken }, func() { _v1 = exp > 0 && time.Until(time.Unix(int64(exp), 0)) <= 24*time.Hour }, func() { do(_v1, func() { _v1 = it.RefreshToken != "" }); setIf(expiring, _v0, true, _v1) })
-				}
-				a := anchor(it)
-				do(it.RefreshToken != "" && it.Status != "禁用" && (a.IsZero() || !a.Add(3*24*time.Hour).After(rnow)), func() { keepalive = append(keepalive, it) })
-			}
-			config.Steps(func() { do(len(checks) > 0, func() { h.Accounts.Refresh(ctx, checks) }) }, func() { _v2 = func(i, j int) bool { return anchor(keepalive[i]).Before(anchor(keepalive[j])) } }, func() { sort.Slice(keepalive, _v2) })
-			for i, n := 0, 0; i < len(keepalive) && n < 3; i++ {
-				do(!expiring[keepalive[i].AccessToken], func() { _, _ = h.Accounts.refreshTokenItem(ctx, keepalive[i], true); n++ })
-			}
-		})
+		_ = h.Accounts.RefreshScheduled(ctx)
 	})
 	runLoop(ctx, func() time.Duration { return 30 * time.Minute }, func() {
 		img := h.Config.Snapshot().Image
-		config.Steps(func() { _, _ = h.Images.CleanupExpired(ctx), h.Tasks.CleanupExpired(ctx) }, func() { _, _ = h.Images.Cleanup(ctx, int64(img.MinFreeMB), false) })
+		config.Steps(func() { _, _ = h.Images.CleanupExpired(ctx), h.Tasks.CleanupExpired(ctx) }, func() { do(h.Uploads != nil, func() { _ = h.Uploads.CleanupExpired(ctx) }) }, func() { _, _ = h.Images.Cleanup(ctx, int64(img.MinFreeMB), false) })
 		do(img.RetentionDays > 0, func() { _ = h.Logs.CleanupExpired(ctx, time.Now().AddDate(0, 0, -img.RetentionDays)) })
 	})
 }
@@ -643,67 +630,125 @@ func PreviewMessages(messages []M) string {
 	return sb.String()
 }
 func (s *AIService) generateImage(ctx Ctx, req ImageRequest, callLog *CallLog, index int) (ImageResult, bool, error) {
-	var routes, plans, token, err, success, acc, cfg, email, convID, data, stored, res, _v6, _v7 = ([]string)(nil), ([]string)(nil), "", error(nil), false, Acc{}, config.RuntimeSettings{}, "", "", ([]byte)(nil), StoredImage{}, ImageResult{}, false, false
-	config.Steps(func() { routes, plans = []string{"web", "codex"}, []string(nil); _v6 = callLog != nil }, func() { do(_v6, func() { routes, plans = callLog.identity.Routes, callLog.identity.Plans }) }, func() { token, err = s.accounts.ImageToken(ctx, routes, plans) })
-	return config.Lazy3(err != nil, func() (ImageResult, bool, error) { return ImageResult{}, false, newImageError(err) }, func() (ImageResult, bool, error) {
-		success = false
-		defer func() {
-			remail := tokenEmail(token)
-			for att := range 2 {
-				var rctx, rcancel, rerr, _v0 = context.Context(nil), context.CancelFunc(nil), error(nil), ""
-				config.Steps(func() { rctx, rcancel = context.WithTimeout(context.Background(), 12*time.Second) }, func() { _v0 = time.Now().UTC().Format(time.RFC3339) }, func() { rerr = s.accounts.repo.ReleaseImageAccount(rctx, remail, success, _v0); rcancel() })
-				if rerr == nil || errors.Is(rerr, repository.ErrNotFound) {
-					return
-				}
-				config.Steps(func() { do(att == 1, func() { log.Printf("归还图片并发名额失败: %v", rerr) }) }, func() { do(att == 0, func() { time.Sleep(50 * time.Millisecond) }) })
+	routes, plans := []string{"web", "codex"}, []string(nil)
+	if callLog != nil {
+		routes, plans = callLog.identity.Routes, callLog.identity.Plans
+	}
+	token, err := s.accounts.ImageToken(ctx, routes, plans)
+	if err != nil {
+		ie := newImageError(err)
+		if ie.Code == "no_authorized_image_account" {
+			callLog.Add("无符合该密钥授权套餐/线路的可用账号", M{"position": index, "plans": plans, "routes": routes})
+		}
+		return ImageResult{}, false, ie
+	}
+	success := false
+	defer func() {
+		remail := tokenEmail(token)
+		for att := range 2 {
+			rctx, rcancel := context.WithTimeout(context.Background(), 12*time.Second)
+			s.accounts.schedulingMu.RLock()
+			rerr := s.accounts.repo.ReleaseImageAccount(rctx, remail, success, time.Now().UTC().Format(time.RFC3339), !s.accounts.DynamicScheduling())
+			s.accounts.schedulingMu.RUnlock()
+			rcancel()
+			if rerr == nil || errors.Is(rerr, repository.ErrNotFound) {
+				return
 			}
-		}()
-		config.Steps(func() { acc, _ = s.accounts.Account(ctx, token) }, func() { cfg, email, convID = s.config.Snapshot(), ptrStr(acc.Email), "" }, func() { callLog.Update(M{"account_email": email}) }, func() { callLog.Add("已选择上游账号", M{"account_email": email, "position": index}) })
-		if acc.IsCodex && slices.Contains(routes, "codex") {
-			var enc, _v0, _v1, _v2, _v3, _v4, _v5 = ([]string)(nil), (*chatgpt.CodexAPI)(nil), (*chatgpt.CodexAPI)(nil), "", "", "", ""
-			enc = make([]string, 0, len(req.Images))
-			for i, img := range req.Images {
-				b64, mt := base64.StdEncoding.EncodeToString(img), imageValue(req.ImageMIMEs, i, "")
-				enc = append(enc, iff(strings.HasPrefix(mt, "image/"), "data:"+mt+";base64,"+b64, b64))
+			if att == 1 {
+				log.Printf("归还图片并发名额失败: %v", rerr)
+			} else {
+				time.Sleep(50 * time.Millisecond)
 			}
-			config.Steps(func() { callLog.Add("请求 Codex 图片生成", M{"position": index}) }, func() { _v1 = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, acc.Proxy, s.proxy) }, func() { _v0 = _v1.WithAccountID(acc.AccountID); _v2 = cfg.Image.CodexModel }, func() { _v3 = cfg.Image.CodexImageModel; _v4 = cmp.Or(req.Size, "2048x2048") }, func() { _v5 = cmp.Or(req.Quality, "auto") }, func() { data, err = _v0.StartImageGen(ctx, req.Prompt, _v2, _v3, enc, _v4, _v5) }, func() { callLog.AddIf(err == nil, "Codex 图片生成完成", M{"position": index}) })
-		} else {
-			var _v13, _v14, _v15, ws, hs, okS, sw, we, sh, he = false, "", M(nil), "", "", false, 0, error(nil), 0, error(nil)
-			var cl, msg, st, stream, serr, ids, _v0, _v1, _v2 = (*chatgpt.OpenAIBackendAPI)(nil), M(nil), M(nil), chatgpt.ImageStreamResult{}, error(nil), ([]string)(nil), (*chatgpt.OpenAIBackendAPI)(nil), false, ""
-			config.Steps(func() { _v0 = chatgpt.NewOpenAIBackendAPIFromSnapshot(token, acc.Proxy, s.proxy, cfg) }, func() { cl = _v0.WithAccountID(acc.AccountID) }, func() { callLog.Add("请求上游对话", M{"position": index, "model": cfg.DefaultModel}) })
-			content := []any{M{"type": "text", "text": req.Prompt + iff(req.Quality != "" && req.Quality != "auto", "\n\n输出图片质量为 "+req.Quality+"。", "")}}
-			for i, img := range req.Images {
-				content = append(content, M{"type": "image", "data": img, "name": imageValue(req.ImageNames, i, "image.png"), "mime": imageValue(req.ImageMIMEs, i, "image/png")})
-			}
-			config.Steps(func() { ws, hs, okS = strings.Cut(strings.ToLower(strings.TrimSpace(req.Size)), "x") }, func() { sw, we = strconv.Atoi(strings.TrimSpace(ws)) }, func() { sh, he = strconv.Atoi(strings.TrimSpace(hs)) })
-			if okS && we == nil && he == nil && sw > 0 && sh > 0 {
+		}
+	}()
+	acc, _ := s.accounts.Account(ctx, token)
+	acc.AccessToken = token
+	codex := acc.IsCodex && slices.Contains(routes, "codex")
+	data, convID, err := s.requestImage(ctx, req, callLog, index, acc, codex, s.config.Snapshot())
+	if err != nil {
+		ie := newImageError(err)
+		ie.ConversationID, ie.AccountEmail = convID, ptrStr(acc.Email)
+		return ImageResult{}, imageRetryable(ie), ie
+	}
+	res, err := s.saveGeneratedImage(ctx, req, callLog, index, data)
+	if err != nil {
+		ie := newImageError(err)
+		ie.ConversationID, ie.AccountEmail = convID, ptrStr(acc.Email)
+		return ImageResult{}, true, ie
+	}
+	success = true
+	return res, false, nil
+}
+func (s *AIService) requestImage(ctx Ctx, req ImageRequest, callLog *CallLog, index int, acc Acc, codex bool, cfg config.RuntimeSettings) (data []byte, convID string, err error) {
+	token, email := acc.AccessToken, ptrStr(acc.Email)
+	callLog.Update(M{"account_email": email})
+	callLog.Add("已选择上游账号", M{"account_email": email, "position": index})
+	if codex {
+		enc := make([]string, 0, len(req.Images))
+		for i, img := range req.Images {
+			b64, mt := base64.StdEncoding.EncodeToString(img), imageValue(req.ImageMIMEs, i, "")
+			enc = append(enc, iff(strings.HasPrefix(mt, "image/"), "data:"+mt+";base64,"+b64, b64))
+		}
+		callLog.Add("请求 Codex 图片生成", M{"position": index})
+		data, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, acc.Proxy, s.proxy).WithAccountID(acc.AccountID).StartImageGen(ctx, req.Prompt, cfg.Image.CodexModel, cfg.Image.CodexImageModel, enc, cmp.Or(req.Size, "2048x2048"), cmp.Or(req.Quality, "auto"))
+		callLog.AddIf(err == nil, "Codex 图片生成完成", M{"position": index})
+		return data, "", err
+	}
+	cl := chatgpt.NewOpenAIBackendAPIFromSnapshot(token, acc.Proxy, s.proxy, cfg).WithAccountID(acc.AccountID)
+	if s.accounts != nil && s.accounts.backendBaseURL != "" {
+		cl.WithBaseURL(s.accounts.backendBaseURL)
+	}
+	callLog.Add("请求上游对话", M{"position": index, "model": cfg.DefaultModel})
+	content := []any{M{"type": "text", "text": req.Prompt + iff(req.Quality != "" && req.Quality != "auto", "\n\n输出图片质量为 "+req.Quality+"。", "")}}
+	for i, img := range req.Images {
+		content = append(content, M{"type": "image", "data": img, "name": imageValue(req.ImageNames, i, "image.png"), "mime": imageValue(req.ImageMIMEs, i, "image/png")})
+	}
+	var st M
+	if ws, hs, okS := strings.Cut(strings.ToLower(strings.TrimSpace(req.Size)), "x"); okS {
+		if sw, we := strconv.Atoi(strings.TrimSpace(ws)); we == nil && sw > 0 {
+			if sh, he := strconv.Atoi(strings.TrimSpace(hs)); he == nil && sh > 0 {
 				ratio, best, bestDiff := float64(sw)/float64(sh), "1:1", math.MaxFloat64
 				for _, opt := range []struct {
 					l string
 					v float64
 				}{{"1:1", 1}, {"4:3", 4.0 / 3}, {"3:4", 3.0 / 4}, {"16:9", 16.0 / 9}, {"9:16", 9.0 / 16}} {
-					d := math.Abs(math.Log(ratio / opt.v))
-					do(d < bestDiff, func() { best, bestDiff = opt.l, d })
+					if d := math.Abs(math.Log(ratio / opt.v)); d < bestDiff {
+						best, bestDiff = opt.l, d
+					}
 				}
 				st = M{"aspect_ratio": best, "image_count": 1}
 			}
-			config.Steps(func() { msg = M{"role": "user", "content": content} }, func() { setIf(msg, "image_generation_settings", any(st), st != nil) }, func() { stream, serr = cl.StartImageConversation(ctx, []M{msg}, cfg.DefaultModel) }, func() { err, convID = serr, stream.ConversationID }, func() { do(convID != "", func() { callLog.Update(M{"conversation_id": convID}) }) }, func() { _v1 = err == nil && convID != ""; _v2 = "上游对话已结束" }, func() { callLog.AddIf(_v1, _v2, M{"conversation_id": convID, "position": index}) })
-			onPoll := func() { callLog.Add("开始轮询上游图片", M{"conversation_id": convID, "position": index}) }
-			run(&err, func() { ids, err = cl.ResolveImageIDs(ctx, stream, onPoll) }, func() { _v13 = len(ids) > 0; _v14 = "开始下载上游图片" }, func() { _v15 = M{"conversation_id": convID, "image_ids": ids, "position": index} }, func() { callLog.AddIf(_v13, _v14, _v15) }, func() { do(len(ids) > 0, func() { data, err = cl.Download(ctx, convID, ids[0]) }) })
 		}
-		wrapErr := func(e error, force bool) (ImageResult, bool, error) {
-			ie := newImageError(e)
-			ie.ConversationID, ie.AccountEmail = convID, email
-			return ImageResult{}, force || imageRetryable(ie), ie
-		}
-		return config.Lazy3(err != nil, func() (ImageResult, bool, error) { return wrapErr(err, false) }, func() (ImageResult, bool, error) {
-			config.Steps(func() { callLog.Add("正在保存图片", M{"position": index, "bytes": len(data)}) }, func() { stored, err = s.images.Save(ctx, data, req.BaseURL) })
-			return config.Lazy3(err != nil, func() (ImageResult, bool, error) { return wrapErr(err, true) }, func() (ImageResult, bool, error) {
-				config.Steps(func() { res = ImageResult{}; res.URL = stored.URL; res.RevisedPrompt = req.Prompt }, func() { res.fileRel = stored.Rel }, func() { res.B64 = iff(req.ResponseFormat != "url", base64.StdEncoding.EncodeToString(data), "") }, func() { _v7 = stored.Width != nil && stored.Height != nil }, func() { do(_v7, func() { res.width, res.height = *stored.Width, *stored.Height }) }, func() { callLog.Add("图片已保存", M{"position": index, "url": stored.URL}); success = true })
-				return res, false, nil
-			})
-		})
+	}
+	msg := M{"role": "user", "content": content}
+	setIf(msg, "image_generation_settings", any(st), st != nil)
+	stream, serr := cl.StartImageConversation(ctx, []M{msg}, cfg.DefaultModel)
+	err, convID = serr, stream.ConversationID
+	if convID != "" {
+		callLog.Update(M{"conversation_id": convID})
+	}
+	callLog.AddIf(err == nil && convID != "", "上游对话已结束", M{"conversation_id": convID, "position": index})
+	onPoll := func() { callLog.Add("开始轮询上游图片", M{"conversation_id": convID, "position": index}) }
+	var ids []string
+	run(&err, func() { ids, err = cl.ResolveImageIDs(ctx, stream, onPoll) }, func() {
+		callLog.AddIf(len(ids) > 0, "开始下载上游图片", M{"conversation_id": convID, "image_ids": ids, "position": index})
+	}, func() {
+		do(len(ids) > 0, func() { data, err = cl.Download(ctx, convID, ids[0]) })
 	})
+	return data, convID, err
+}
+func (s *AIService) saveGeneratedImage(ctx Ctx, req ImageRequest, callLog *CallLog, index int, data []byte) (ImageResult, error) {
+	callLog.Add("正在保存图片", M{"position": index, "bytes": len(data)})
+	stored, err := s.images.Save(ctx, data, req.BaseURL, req.Prompt)
+	if err != nil {
+		return ImageResult{}, err
+	}
+	res := ImageResult{URL: stored.URL, RevisedPrompt: req.Prompt, fileRel: stored.Rel, B64: iff(req.ResponseFormat != "url", base64.StdEncoding.EncodeToString(data), "")}
+	if stored.Width != nil && stored.Height != nil {
+		res.width, res.height = *stored.Width, *stored.Height
+	}
+	callLog.Add("图片已保存", M{"position": index, "url": stored.URL})
+	return res, nil
 }
 func (s *AIService) Images(ctx Ctx, req ImageRequest, callLog *CallLog) ([]ImageResult, error) {
 	var cfg, matched, runCtx, cancel, results, errs, wait, finalErr, urls, prompt, _v1 = config.RuntimeSettings{}, "", context.Context(nil), context.CancelFunc(nil), ([]ImageResult)(nil), (chan error)(nil), sync.WaitGroup{}, error(nil), ([]string)(nil), "", false
@@ -764,9 +809,39 @@ func (s *AIService) Images(ctx Ctx, req ImageRequest, callLog *CallLog) ([]Image
 		return config.Lazy2(preErr != nil, func() ([]ImageResult, error) { return failLog(preErr) }, func() ([]ImageResult, error) {
 			config.Steps(func() { req.Images = applyMasks(req.Images, req.Masks); runCtx, cancel = context.WithCancel(ctx) })
 			defer cancel()
+			var slots chan struct{}
+			if cfg.Image.SchedulingMode == "dynamic" && req.Count > 1 {
+				var routes, plans []string
+				if callLog != nil {
+					routes, plans = callLog.identity.Routes, callLog.identity.Plans
+				}
+				capacity, capErr := s.accounts.ImageCapacity(ctx, routes, plans, len(req.Images) > 0)
+				if capErr != nil {
+					return failLog(newImageError(capErr))
+				}
+				slots = make(chan struct{}, max(1, min(capacity, req.Count)))
+			}
 			results, errs = make([]ImageResult, req.Count), make(chan error, req.Count)
 			for idx := range req.Count {
 				wait.Go(func() {
+					if cfg.Image.SchedulingMode == "dynamic" {
+						if slots != nil {
+							select {
+							case slots <- struct{}{}:
+								defer func() { <-slots }()
+							case <-runCtx.Done():
+								return
+							}
+						}
+						res, err := s.generateDynamicWithRetry(runCtx, req, callLog, idx, cfg.Image.AccountRetries)
+						if err != nil {
+							errs <- err
+							cancel()
+							return
+						}
+						results[idx] = res
+						return
+					}
 					for attempt := 0; runCtx.Err() == nil; attempt++ {
 						res, retry, err := s.generateImage(runCtx, req, callLog, idx)
 						if err == nil {
@@ -1383,31 +1458,73 @@ func (s *AIService) evalAIReview(ctx Ctx, ep, key, model string, content any) (d
 	return decRaw, kind, norm, preview, iff(kind == "", "ambig", "ok"), code, nil
 }
 func (s *AIService) reviewRequest(ctx Ctx, scope, text string, images []ReviewImage, callLog *CallLog) error {
-	var st, ep, key, model, revText, stripped, trunc, content, attached, ev = config.AIReviewSettings{}, "", "", "", "", 0, 0, any(nil), 0, M(nil)
-	return config.Lazy1(s == nil || s.config == nil, func() error { return nil }, func() error {
-		st = s.config.AIReviewSettings()
-		return config.Lazy1(!st.Enabled || (scope == "text" && st.Scope != "all") || (strings.TrimSpace(text) == "" && (!st.ReviewImages || len(images) == 0)), func() error { return nil }, func() error {
-			var cleanStr, rs, half, _v4, _v5, _v6, _v7, _v8, _v9, _v10 = "", ([]rune)(nil), 0, (func(string) string)(nil), false, M(nil), "", false, "", M(nil)
-			config.Steps(func() { ep = buildAIReviewURL(st.BaseURL); key = strings.TrimSpace(st.APIKey) }, func() { model = strings.TrimSpace(st.Model) })
-			if ep == "" || key == "" || model == "" {
-				err := &ReviewError{errors.New("AI 审核配置不完整，请检查 Base URL、API Key 和 Model"), 400, "invalid_request_error", "ai_review_config_incomplete"}
-				callLog.Add("AI 审核配置不完整", M{"error": err.Error()})
-				return err
-			}
-			config.Steps(func() { _v4 = func(string) string { stripped++; return "[image]" } }, func() { cleanStr = base64DataURIPattern.ReplaceAllStringFunc(text, _v4) }, func() { rs, half = []rune(cleanStr), (maxReviewTextRunes-len([]rune(reviewTruncationMarker)))/2 })
-			revText, trunc = lazy(len(rs) > maxReviewTextRunes, func() string { return string(rs[:half]) + reviewTruncationMarker + string(rs[len(rs)-half:]) }, cleanStr), max(0, iff(len(rs) > maxReviewTextRunes, len(rs)-2*half, 0))
-			config.Steps(func() { _v5 = stripped > 0 || trunc > 0; _v6 = M{}; _v6["event"] = "ai_review_text_sanitized" }, func() { _v6["original_text_len"] = len(text); _v6["review_text_len"] = len(revText) }, func() { _v6["base64_blocks_stripped"] = stripped; _v6["truncated_chars"] = trunc }, func() { logJSONIf(_v5, _v6); _v7 = cmp.Or(strings.TrimSpace(st.Prompt), DefaultAIReviewPrompt) }, func() { content, attached = buildReviewContent(_v7, revText, images, st.ReviewImages) })
-			decRaw, kind, norm, preview, stage, code, err := s.evalAIReview(ctx, ep, key, model, content)
-			if stage == "ok" {
-				var _v0, _v1, _v2, _v3 = false, false, M(nil), false
-				config.Steps(func() { _v0 = kind == "allow" }, func() { callLog.AddIf(_v0, "AI 审核通过", M{"model": model, "attached_images": attached}) }, func() { _v1 = kind == "reject"; _v2 = M{}; _v2["event"] = "ai_review_rejected" }, func() { _v2["scope"] = scope; _v2["model"] = model; _v2["attached_images"] = attached }, func() { _v2["decision"] = truncatePreview(norm, 100); logJSONIf(_v1, _v2); _v3 = kind == "reject" }, func() { callLog.AddIf(_v3, "AI 审核未通过", M{"model": model, "attached_images": attached}) })
-				return iff[error](kind == "allow", nil, &ReviewError{errors.New("AI 审核未通过，拒绝本次任务"), 400, "invalid_request_error", "content_policy_violation"})
-			}
-			evs := map[string]M{"req": {"event": "ai_review_request_failed", "status_code": code, "error": errStr(err), "scope": scope, "attached_images": attached}, "json": {"event": "ai_review_response_not_json", "status_code": code, "body_preview": preview, "error": errStr(err)}, "shape": {"event": "ai_review_malformed_response", "error": errStr(err), "status_code": code, "body_preview": preview}, "ambig": {"event": "ai_review_ambiguous_decision", "decision": truncatePreview(decRaw, 100)}}
-			config.Steps(func() { ev = evs[stage]; logJSONIf(ctx.Err() == nil, ev); _v8 = ctx.Err() == nil }, func() { _v9 = "AI 审核异常" }, func() { _v10 = M{"event": ev["event"], "fail_open": st.FailOpen, "error": ev["error"]} }, func() { callLog.AddIf(_v8, _v9, _v10) })
-			return cmp.Or(ctx.Err(), iff[error](st.FailOpen, nil, &ReviewError{errors.New("AI 审核服务暂时不可用，请稍后重试"), 503, "server_error", "ai_review_unavailable"}))
-		})
-	})
+	if s == nil || s.config == nil {
+		return nil
+	}
+	st := s.config.AIReviewSettings()
+	hasText := strings.TrimSpace(text) != ""
+	hasImages := st.ReviewImages && len(images) > 0
+	if !st.Enabled || (scope == "text" && st.Scope != "all") || (!hasText && !hasImages) {
+		return nil
+	}
+	ep, key, model := buildAIReviewURL(st.BaseURL), strings.TrimSpace(st.APIKey), strings.TrimSpace(st.Model)
+	if ep == "" || key == "" || model == "" {
+		err := &ReviewError{errors.New("AI 审核配置不完整，请检查 Base URL、API Key 和 Model"), 400, "invalid_request_error", "ai_review_config_incomplete"}
+		callLog.Add("AI 审核配置不完整", M{"error": err.Error()})
+		return err
+	}
+	stripped := 0
+	cleanStr := base64DataURIPattern.ReplaceAllStringFunc(text, func(string) string { stripped++; return "[image]" })
+	rs, half := []rune(cleanStr), (maxReviewTextRunes-len([]rune(reviewTruncationMarker)))/2
+	revText := lazy(len(rs) > maxReviewTextRunes, func() string { return string(rs[:half]) + reviewTruncationMarker + string(rs[len(rs)-half:]) }, cleanStr)
+	trunc := max(0, iff(len(rs) > maxReviewTextRunes, len(rs)-2*half, 0))
+	logJSONIf(stripped > 0 || trunc > 0, M{"event": "ai_review_text_sanitized", "original_text_len": len(text), "review_text_len": len(revText), "base64_blocks_stripped": stripped, "truncated_chars": trunc})
+	prompt := cmp.Or(strings.TrimSpace(st.Prompt), DefaultAIReviewPrompt)
+	if hasText {
+		content, _ := buildReviewContent(prompt, revText, nil, false)
+		if err := s.reviewOnce(ctx, st, ep, key, model, content, 0, "text", scope, len(images), callLog); err != nil {
+			return err
+		}
+	}
+	if hasImages {
+		content, attached := buildReviewContent(prompt, revText, images, true)
+		return s.reviewOnce(ctx, st, ep, key, model, content, attached, "image", scope, len(images), callLog)
+	}
+	return nil
+}
+func (s *AIService) reviewOnce(ctx Ctx, st config.AIReviewSettings, ep, key, model string, content any, attached int, target, scope string, imageCount int, callLog *CallLog) error {
+	onFailure := func(ev M) error {
+		ev["target"] = target
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		logJSONEvent(ev)
+		callLog.Add("AI 审核异常", M{"target": target, "event": ev["event"], "fail_open": st.FailOpen, "error": ev["error"]})
+		if st.FailOpen {
+			return nil
+		}
+		return &ReviewError{errors.New("AI 审核服务暂时不可用，请稍后重试"), 503, "server_error", "ai_review_unavailable"}
+	}
+	if target == "image" && attached == 0 {
+		return onFailure(M{"event": "ai_review_image_preparation_failed", "error": "所有待审核图片均无法处理", "scope": scope, "image_count": imageCount})
+	}
+	decRaw, kind, norm, preview, stage, code, err := s.evalAIReview(ctx, ep, key, model, content)
+	if stage == "ok" {
+		if kind == "allow" {
+			callLog.Add("AI 审核通过", M{"target": target, "model": model, "attached_images": attached})
+			return nil
+		}
+		logJSONEvent(M{"event": "ai_review_rejected", "scope": scope, "target": target, "model": model, "attached_images": attached, "decision": truncatePreview(norm, 100)})
+		callLog.Add("AI 审核未通过", M{"target": target, "model": model, "attached_images": attached})
+		return &ReviewError{errors.New("AI 审核未通过，拒绝本次任务"), 400, "invalid_request_error", "content_policy_violation"}
+	}
+	evs := map[string]M{
+		"req":   {"event": "ai_review_request_failed", "status_code": code, "error": errStr(err), "scope": scope, "attached_images": attached},
+		"json":  {"event": "ai_review_response_not_json", "status_code": code, "body_preview": preview, "error": errStr(err)},
+		"shape": {"event": "ai_review_malformed_response", "error": errStr(err), "status_code": code, "body_preview": preview},
+		"ambig": {"event": "ai_review_ambiguous_decision", "decision": truncatePreview(decRaw, 100)},
+	}
+	return onFailure(evs[stage])
 }
 func (s *AIService) TestAIReview(ctx Ctx, promptText string) M {
 	var started, st, ep, key, model, content, _v0, _v1 = time.Time{}, config.AIReviewSettings{}, "", "", "", any(nil), "", ""
@@ -1433,12 +1550,39 @@ func (s *AIService) TestAIReview(ctx Ctx, promptText string) M {
 		})
 	})
 }
-func NewAccountService(r *Repo, p *ProxyService) *AccountService { return &AccountService{r, p} }
+func NewAccountService(r *Repo, p *ProxyService) *AccountService {
+	return &AccountService{repo: r, proxy: p, locks: map[string]*sync.Mutex{}}
+}
 
+func (s *AccountService) List(ctx Ctx, page, pageSize int, query, accountType, status string) ([]Acc, int64, []string, error) {
+	if s.DynamicScheduling() {
+		return s.repo.AccountPageWithLimit(ctx, page, pageSize, query, accountType, status, s.DailyLimit(), time.Now().UTC())
+	}
+	return s.repo.AccountPage(ctx, page, pageSize, query, accountType, status)
+}
+func (s *AccountService) Summary(ctx Ctx) (map[string]int64, error) {
+	if s.DynamicScheduling() {
+		return s.repo.AccountSummaryWithLimit(ctx, s.DailyLimit(), time.Now().UTC())
+	}
+	return s.repo.AccountSummary(ctx)
+}
 func (s *AccountService) Account(c Ctx, t string) (Acc, error) {
 	return s.repo.AccountByEmail(c, tokenEmail(t))
 }
 func (s *AccountService) Update(c Ctx, t string, v M) (Acc, error) {
+	s.schedulingMu.RLock()
+	defer s.schedulingMu.RUnlock()
+	if status, ok := v["status"]; ok {
+		if err := validateAccountStatus(status, s.DynamicScheduling()); err != nil {
+			return Acc{}, err
+		}
+	}
+	if quota, ok := v["quota"].(int); ok {
+		if quota < 0 {
+			return Acc{}, errors.New("额度不能为负数")
+		}
+		v["remaining"] = quota
+	}
 	return s.repo.UpdateAccount(c, tokenEmail(t), v)
 }
 func (s *AccountService) RefreshQuota(c Ctx, t string) (Acc, error) { return s.remoteInfo(c, t) }
@@ -1448,30 +1592,75 @@ func (s *AccountService) RecordTextError(c Ctx, t string, err error) {
 }
 func (s *AccountService) withTextClient(ctx Ctx, cfg config.RuntimeSettings, model string, accountTypes map[string]bool, callLog *CallLog, fn func(*chatgpt.OpenAIBackendAPI, string) (bool, error)) error {
 	if callLog != nil && len(callLog.identity.Plans) > 0 {
-		var allowed, _v0 = (map[string]bool)(nil), ([]string)(nil)
-		config.Steps(func() { allowed = make(map[string]bool, len(callLog.identity.Plans)) }, func() { _v0 = callLog.identity.Plans }, func() { each(_v0, func(p string) { allowed[p] = accountTypes == nil || accountTypes[p] }) }, func() { accountTypes = allowed })
+		allowed := make(map[string]bool, len(callLog.identity.Plans))
+		for _, p := range callLog.identity.Plans {
+			allowed[p] = accountTypes == nil || accountTypes[p]
+		}
+		accountTypes = allowed
 	}
 	excluded, tried := map[string]bool{}, map[string]bool{}
+	var retryToken string
 	for {
-		var tok, acc, err, email, canRetry, refreshed, rerr, _v0, _v1, _v5, _v6, qdb, exEmails, selItem, qerr, _v2, _v3, _v4, _v9, _v10 = "", Acc{}, error(nil), "", false, "", error(nil), (*chatgpt.OpenAIBackendAPI)(nil), (*chatgpt.OpenAIBackendAPI)(nil), (*gorm.DB)(nil), (*gorm.DB)(nil), (*gorm.DB)(nil), ([]string)(nil), Acc{}, error(nil), (*gorm.DB)(nil), "", (*gorm.DB)(nil), false, error(nil)
-		config.Steps(func() { _v2 = s.repo.DB(ctx) }, func() { _v3 = "access_token <> '' AND email IS NOT NULL AND email <> '' AND status NOT IN ?" }, func() { qdb = _v2.Where(_v3, repository.InactiveStatuses) })
-		if accountTypes != nil {
-			var types, _v0 = ([]string)(nil), (func(string, bool))(nil)
-			config.Steps(func() { types = []string{} }, func() { _v0 = func(t string, ok bool) { do(ok, func() { types = append(types, t) }) } }, func() { config.EachM(accountTypes, _v0); qdb = qdb.Where("type IN ?", types) })
+		tok := retryToken
+		retryToken = ""
+		retrying := tok != ""
+		if !retrying {
+			qdb := s.repo.DB(ctx).Where("access_token <> '' AND email IS NOT NULL AND email <> '' AND status NOT IN ?", repository.InactiveStatuses)
+			if accountTypes != nil {
+				types := []string{}
+				for t, ok := range accountTypes {
+					if ok {
+						types = append(types, t)
+					}
+				}
+				if len(types) == 0 {
+					return fmt.Errorf("model %q is not available to any active account", model)
+				}
+				qdb = qdb.Where("type IN ?", types)
+			}
+			var exEmails []string
+			for t, ex := range excluded {
+				if e := tokenEmail(t); ex && e != "" {
+					exEmails = append(exEmails, e)
+				}
+			}
+			if len(exEmails) > 0 {
+				qdb = qdb.Where("email NOT IN ?", exEmails)
+			}
+			selItem, qerr := repository.First[Acc](qdb.Order("COALESCE(last_used_at, '') ASC, id ASC"))
+			if qerr != nil {
+				if errors.Is(qerr, repository.ErrNotFound) {
+					return fmt.Errorf("model %q is not available to any active account", model)
+				}
+				return qerr
+			}
+			nextTok, rerr := s.RefreshToken(ctx, selItem.AccessToken, false)
+			if rerr != nil {
+				tok = selItem.AccessToken
+			} else {
+				tok = nextTok
+			}
 		}
-		config.EachM(excluded, func(t string, ex bool) {
-			e := tokenEmail(t)
-			do(ex && e != "", func() { exEmails = append(exEmails, e) })
-		})
-		config.Steps(func() { do(len(exEmails) > 0, func() { qdb = qdb.Where("email NOT IN ?", exEmails) }) }, func() { _v4 = qdb.Order("COALESCE(last_used_at, '') ASC, id ASC") }, func() { selItem, qerr = repository.First[Acc](_v4) })
-		tok = lazy(qerr == nil, func() string { t, e := s.refreshTokenItem(ctx, selItem, false); qerr = e; return t }, "")
-		config.Steps(func() { _v9 = errors.Is(qerr, repository.ErrNotFound) }, func() { _v10 = fmt.Errorf("model %q is not available to any active account", model) }, func() { err = iff(_v9, _v10, qerr) }, func() { run(&err, func() { tried[tok] = true; acc, err = s.Account(ctx, tok) }) })
+		tried[tok] = true
+		acc, err := s.Account(ctx, tok)
 		if err != nil {
 			return err
 		}
-		email = ptrStr(acc.Email)
-		do(tokenEmail(tok) != "", func() { _v6 = s.repo.DB(ctx).Model(&Acc{}).Where("email = ?", tokenEmail(tok)) }, func() { _v5 = _v6.Update("last_used_at", time.Now().UTC().Format(time.RFC3339)); _ = _v5.Error })
-		config.Steps(func() { callLog.Update(M{"account_email": email}) }, func() { callLog.Add("已选择上游账号", M{"account_email": email}) }, func() { _v1 = chatgpt.NewOpenAIBackendAPIFromSnapshot(tok, acc.Proxy, s.proxy, cfg) }, func() { _v0 = _v1.WithAccountID(acc.AccountID); canRetry, err = fn(_v0, email) })
+		if acc.Status == "禁用" || acc.Status == "异常" || (accountTypes != nil && !accountTypes[acc.Type]) {
+			excluded[tok] = true
+			continue
+		}
+		email := ptrStr(acc.Email)
+		if tokenEmail(tok) != "" {
+			_ = s.repo.DB(ctx).Model(&Acc{}).Where("email = ?", tokenEmail(tok)).Update("last_used_at", time.Now().UTC().Format(time.RFC3339)).Error
+		}
+		callLog.Update(M{"account_email": email})
+		callLog.Add("已选择上游账号", M{"account_email": email})
+		cl := chatgpt.NewOpenAIBackendAPIFromSnapshot(tok, acc.Proxy, s.proxy, cfg).WithAccountID(acc.AccountID)
+		if s.backendBaseURL != "" {
+			cl.WithBaseURL(s.backendBaseURL)
+		}
+		canRetry, err := fn(cl, email)
 		if err == nil {
 			return nil
 		}
@@ -1479,25 +1668,69 @@ func (s *AccountService) withTextClient(ctx Ctx, cfg config.RuntimeSettings, mod
 		if !canRetry || !invalidTokenError(err) {
 			return err
 		}
-		refreshed, rerr = s.RefreshToken(ctx, tok, true)
-		if rerr == nil && refreshed != "" && refreshed != tok && !tried[refreshed] {
+		if retrying {
+			s.MarkInvalidIfTokenMatches(ctx, acc.ID, tok, err.Error())
+			excluded[tok] = true
 			continue
 		}
-		config.Steps(func() { excluded[tok] = true; s.RemoveInvalid(ctx, tok) })
+		refreshed, authFailed, rerr := s.RefreshAfterUnauthorized(ctx, tok)
+		if rerr == nil && refreshed != "" && refreshed != tok && !tried[refreshed] {
+			retryToken = refreshed
+			continue
+		}
+		if authFailed {
+			s.MarkInvalidIfTokenMatches(ctx, acc.ID, tok, err.Error())
+		}
+		excluded[tok] = true
 	}
 }
 func (s *AccountService) Add(ctx Ctx, items []Acc) (added, skipped, refreshed int, refreshErrors []MS, err error) {
-	var _v2, _v3, _v4 = ([]string)(nil), (func())(nil), (func())(nil)
-	var now, deduped, dupSkipped, unique, updated = "", (map[string]Acc)(nil), 0, ([]Acc)(nil), 0
-	config.Steps(func() { now = time.Now().UTC().Format(time.RFC3339); deduped = make(map[string]Acc, len(items)) }, func() { dupSkipped = 0 })
-	for _, it := range items {
-		run(&err, func() { err = applyTokenClaims(&it) }, func() {
-			var dup, cur, e = false, repository.Account{}, error(nil)
-			config.Steps(func() { _, dup = deduped[*it.Email]; do(dup, func() { dupSkipped++ }) }, func() { cur, e = s.repo.AccountByEmail(ctx, *it.Email) }, func() { do(e == nil, func() { it = mergeImportedAccount(cur, it) }) }, func() { setVal(e != nil && !errors.Is(e, repository.ErrNotFound), &err, e) }, func() { it.CreatedAt = cmp.Or(it.CreatedAt, now); it.Status = cmp.Or(it.Status, "正常") }, func() { it.Type = cmp.Or(it.Type, "free"); deduped[*it.Email] = it })
-		})
+	now := time.Now().UTC().Format(time.RFC3339)
+	deduped := make(map[string]Acc, len(items))
+	dupSkipped := 0
+	var unique []Acc
+	var updated int
+	if err = func() error {
+		s.schedulingMu.RLock()
+		defer s.schedulingMu.RUnlock()
+		dynamic := s.DynamicScheduling()
+		for _, it := range items {
+			if err := applyTokenClaims(&it); err != nil {
+				return err
+			}
+			if _, dup := deduped[*it.Email]; dup {
+				dupSkipped++
+			}
+			cur, e := s.repo.AccountByEmail(ctx, *it.Email)
+			if e == nil {
+				it = mergeImportedAccount(cur, it)
+			} else if !errors.Is(e, repository.ErrNotFound) {
+				return e
+			}
+			it.CreatedAt = cmp.Or(it.CreatedAt, now)
+			it.Status = cmp.Or(it.Status, "正常")
+			if dynamic && it.Status == "限流" {
+				it.Status = "正常"
+			}
+			if err := validateAccountStatus(it.Status, dynamic); err != nil {
+				return err
+			}
+			it.Type = cmp.Or(it.Type, "free")
+			deduped[*it.Email] = it
+		}
+		unique = slices.Collect(maps.Values(deduped))
+		save := s.repo.SaveAccounts
+		if dynamic {
+			save = s.repo.SaveDynamicAccounts
+		}
+		var saveErr error
+		added, updated, saveErr = save(ctx, unique)
+		return saveErr
+	}(); err != nil {
+		return 0, 0, 0, nil, err
 	}
-	config.Steps(func() { unique = slices.Collect(maps.Values(deduped)) }, func() { _v3 = func() { added, updated, err = s.repo.SaveAccounts(ctx, unique) } }, func() { _v4 = func() { _v2 = mapTo(unique, func(it Acc) string { return it.AccessToken }) } }, func() { run(&err, _v3, _v4, func() { refreshed, refreshErrors = s.Refresh(ctx, _v2) }) })
-	return iff(err == nil, added, 0), iff(err == nil, updated+dupSkipped, 0), refreshed, refreshErrors, err
+	refreshed, refreshErrors = s.Refresh(ctx, mapTo(unique, func(it Acc) string { return it.AccessToken }))
+	return added, updated + dupSkipped, refreshed, refreshErrors, nil
 }
 func (s *AccountService) Delete(ctx Ctx, tokens []string) (int64, error) {
 	var emails []string
@@ -1508,8 +1741,19 @@ func (s *AccountService) Delete(ctx Ctx, tokens []string) (int64, error) {
 	})
 }
 func (s *AccountService) RefreshToken(ctx Ctx, token string, force bool) (string, error) {
-	item, err := s.repo.AccountByEmail(ctx, tokenEmail(token))
-	return lazy(err == nil, func() string { t, e := s.refreshTokenItem(ctx, item, force); err = e; return t }, ""), err
+	email := tokenEmail(token)
+	if email == "" {
+		return "", repository.ErrNotFound
+	}
+	failedToken := ""
+	if force {
+		failedToken = token
+	}
+	next, _, err := s.refreshTokenForEmail(ctx, email, failedToken, force, 24*time.Hour)
+	if next != "" {
+		return next, nil
+	}
+	return token, err
 }
 func (s *AccountService) ImageToken(ctx Ctx, routes, plans []string) (string, error) {
 	attempted := map[string]bool{}
@@ -1520,8 +1764,14 @@ func (s *AccountService) ImageToken(ctx Ctx, routes, plans []string) (string, er
 		}
 		if !acquired {
 			avail, err := s.repo.ImageAccountAvailable(ctx, routes, plans, attempted)
-			if err != nil || !avail {
-				return "", cmp.Or(err, fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted)))
+			if err != nil {
+				return "", err
+			}
+			if !avail {
+				if authErr := s.checkImageAuthorization(ctx, repository.ImageSelectFilter{Routes: routes, Plans: plans}); authErr != nil {
+					return "", authErr
+				}
+				return "", fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted))
 			}
 			t := time.NewTimer(time.Second)
 			select {
@@ -1532,8 +1782,11 @@ func (s *AccountService) ImageToken(ctx Ctx, routes, plans []string) (string, er
 			}
 			continue
 		}
-		config.Steps(func() { attempts++; do(sel.Email != nil, func() { attempted[*sel.Email] = true }) })
-		acc, err := s.remoteInfoAccount(ctx, sel)
+		attempts++
+		if sel.Email != nil {
+			attempted[*sel.Email] = true
+		}
+		acc, err := s.refreshAccountInfo(ctx, sel.AccessToken, false)
 		if err == nil && acc.Status == "正常" && acc.Quota > 0 && (acc.IsCodex || slices.Contains(routes, "web")) && (len(plans) == 0 || slices.Contains(plans, acc.Type)) {
 			return acc.AccessToken, nil
 		}
@@ -1566,54 +1819,36 @@ func (s *AccountService) RefreshAll(ctx Ctx) (n int, errs []MS, err error) {
 	do(err == nil, func() { n, errs = s.Refresh(ctx, mapTo(items, func(it Acc) string { return it.AccessToken })) })
 	return n, errs, err
 }
-func (s *AccountService) refreshTokenItem(ctx Ctx, item Acc, force bool) (string, error) {
-	claims := tokenClaims(item.AccessToken)
-	exp, _ := claims["exp"].(float64)
-	return config.Lazy2(item.Email == nil || *item.Email == "" || item.RefreshToken == "" || (!force && (exp == 0 || time.Until(time.Unix(int64(exp), 0)) > 24*time.Hour)), func() (string, error) { return item.AccessToken, nil }, func() (string, error) {
-		recErr := func(msg string) (string, error) {
-			_, _ = s.repo.UpdateAccount(ctx, *item.Email, M{"last_error": msg})
-			return item.AccessToken, nil
-		}
-		clientID := strFromMap(claims, "client_id")
-		return config.Lazy2(clientID == "", func() (string, error) { return recErr("refresh token failed: missing client_id") }, func() (string, error) {
-			form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {item.RefreshToken}, "client_id": {clientID}}
-			body, code, err := doHTTP(ctx, s.proxy.Client(item.Proxy, false, false), "POST", openAIAuthBase+"/oauth/token", http.Header{"Content-Type": {"application/x-www-form-urlencoded"}, "User-Agent": {openAIUserAgent}}, strings.NewReader(form.Encode()), 1<<20)
-			return config.Lazy2(err != nil, func() (string, error) { return recErr(redactProxy(err.Error())) }, func() (string, error) {
-				var res, newTok, now, _v0 = M(nil), "", "", M(nil)
-				config.Steps(func() { _ = json.Unmarshal(body, &res); newTok = strFromMap(res, "access_token") })
-				if code != 200 || newTok == "" {
-					return recErr(fmt.Sprintf("oauth_refresh_http_%d: %s", code, oauthErrorDetail(res, body)))
-				}
-				config.Steps(func() { now = time.Now().UTC().Format(time.RFC3339); _v0 = M{}; _v0["access_token"] = newTok }, func() { _v0["refresh_token"] = cmp.Or(strFromMap(res, "refresh_token"), item.RefreshToken) }, func() { _v0["id_token"] = cmp.Or(strFromMap(res, "id_token"), item.IDToken) }, func() { _v0["email"] = item.Email; _v0["user_id"] = item.UserID }, func() { _v0["account_id"] = item.AccountID; _v0["type"] = item.Type }, func() { _v0["is_codex"] = item.IsCodex; _v0["proxy"] = item.Proxy; _v0["last_refresh_at"] = &now }, func() { _v0["last_error"] = nil; _, err = s.repo.UpdateAccount(ctx, *item.Email, _v0) }, func() { do(err != nil, func() { _, _ = recErr(err.Error()) }) })
-				return iff(err == nil, newTok, item.AccessToken), err
-			})
-		})
-	})
-}
 func (s *AccountService) remoteInfo(ctx Ctx, token string) (Acc, error) {
-	item, err := s.repo.AccountByEmail(ctx, tokenEmail(token))
-	return lazy(err == nil, func() Acc { a, e := s.remoteInfoAccount(ctx, item); err = e; return a }, Acc{}), err
+	return s.refreshAccountInfo(ctx, token, s.DynamicScheduling())
 }
-func (s *AccountService) remoteInfoAccount(ctx Ctx, item Acc) (Acc, error) {
-	return config.Lazy2(item.Email == nil || *item.Email == "", func() (Acc, error) { return Acc{}, repository.ErrNotFound }, func() (Acc, error) {
-		email := *item.Email
-		reload := func() { ri, e := s.repo.AccountByEmail(ctx, email); setVal(e == nil, &item, ri) }
-		active, _ := s.refreshTokenItem(ctx, item, false)
-		do(active != item.AccessToken, reload)
-		quota := func(tok string) (int, string, error) {
-			return chatgpt.NewOpenAIBackendAPI(tok, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
-		}
-		rem, resetAfter, err := quota(active)
-		if err != nil && invalidTokenError(err) {
-			rf, _ := s.refreshTokenItem(ctx, item, true)
-			do(rf != active, func() { config.Steps(func() { reload(); rem, resetAfter, err = quota(rf); active = rf }) })
-		}
-		if err != nil {
-			do(invalidTokenError(err), func() { s.RecordTextError(ctx, active, err); s.RemoveInvalid(ctx, active) })
-			return Acc{}, err
-		}
-		return s.repo.UpdateAccount(ctx, email, M{"quota": rem, "remaining": rem, "reset_after": &resetAfter, "status": iff(item.Status == "禁用", "禁用", iff(rem == 0, "限流", "正常")), "last_error": nil})
+func (s *AccountService) refreshAccountInfo(ctx Ctx, token string, dynamic bool) (Acc, error) {
+	var remaining int
+	var resetAfter string
+	var client *chatgpt.OpenAIBackendAPI
+	item, err := s.withAccountBackend(ctx, token, func(active *chatgpt.OpenAIBackendAPI) error {
+		client = active
+		var qerr error
+		remaining, resetAfter, qerr = client.QuotaInfo(ctx)
+		return qerr
 	})
+	if err != nil {
+		return Acc{}, err
+	}
+	if dynamic {
+		planType, accountID, planErr := client.AccountPlan(ctx)
+		if planErr != nil {
+			planErr = fmt.Errorf("套餐查询失败，%w", planErr)
+		}
+		updated, saveErr := s.repo.RecordAccountHealthCheck(ctx, item.ID, planType, accountID, remaining, resetAfter, planErr)
+		return updated, errors.Join(planErr, saveErr)
+	}
+	s.schedulingMu.RLock()
+	defer s.schedulingMu.RUnlock()
+	if s.DynamicScheduling() {
+		return s.repo.RecordAccountHealthCheck(ctx, item.ID, "", "", remaining, resetAfter, nil)
+	}
+	return s.repo.RecordStaticQuota(ctx, item.ID, remaining, resetAfter)
 }
 func oauthErrorDetail(res M, body []byte) string {
 	return truncatePreview(cmp.Or(strFromMap(res, "error_description"), strFromMap(res, "error"), strFromMap(res, "message"), string(body)), 300)
@@ -1631,9 +1866,15 @@ func tokenEmail(token string) string {
 	return strings.TrimSpace(strFromMap(p, "email"))
 }
 func (s *AccountService) RemoveInvalid(ctx Ctx, t string) {
-	alt(s.proxy.config.Snapshot().Account.AutoRemoveInvalid, func() { _, _ = s.Delete(ctx, []string{t}) }, func() {
-		_, _ = s.repo.UpdateAccount(ctx, tokenEmail(t), M{"status": "异常", "quota": 0, "remaining": 0})
-	})
+	email := tokenEmail(t)
+	if email == "" {
+		return
+	}
+	item, err := s.repo.AccountByEmail(ctx, email)
+	if err != nil {
+		return
+	}
+	s.MarkInvalidIfTokenMatches(ctx, item.ID, t, "")
 }
 func invalidTokenError(err error) bool {
 	var ue *chatgpt.UpstreamHTTPError
@@ -1642,19 +1883,8 @@ func invalidTokenError(err error) bool {
 func mergeImportedAccount(cur, in Acc) Acc {
 	return Acc{ID: cur.ID, AccessToken: in.AccessToken, RefreshToken: cmp.Or(in.RefreshToken, cur.RefreshToken), IDToken: cmp.Or(in.IDToken, cur.IDToken), Email: cmp.Or(in.Email, cur.Email), UserID: cmp.Or(in.UserID, cur.UserID), AccountID: cmp.Or(in.AccountID, cur.AccountID), Type: cmp.Or(in.Type, cur.Type), IsCodex: in.IsCodex, Status: cmp.Or(in.Status, cur.Status), Quota: cmp.Or(in.Quota, cur.Quota), Proxy: cmp.Or(in.Proxy, cur.Proxy), Remaining: cmp.Or(in.Remaining, cur.Remaining), ResetAfter: cmp.Or(in.ResetAfter, cur.ResetAfter), Success: cmp.Or(in.Success, cur.Success), Fail: cmp.Or(in.Fail, cur.Fail), LastUsedAt: cmp.Or(in.LastUsedAt, cur.LastUsedAt), LastRefreshAt: cmp.Or(in.LastRefreshAt, cur.LastRefreshAt), LastError: cmp.Or(in.LastError, cur.LastError), CreatedAt: cmp.Or(in.CreatedAt, cur.CreatedAt), ImageInflight: cmp.Or(in.ImageInflight, cur.ImageInflight)}
 }
-func applyTokenClaims(item *Acc) (err error) {
-	var claims, auth, prof, ok = M(nil), M(nil), M(nil), false
-	run(&err, func() {
-		config.Steps(func() { claims, err = parseJWTClaims(item.AccessToken) }, func() { item.IsCodex = claims["client_id"] == codexClientID })
-	}, func() { auth, ok = claims["https://api.openai.com/auth"].(M) }, func() { err = iff(!ok, errors.New("access_token 缺少账号声明"), nil) }, func() { item.Type = strings.ToLower(cmp.Or(strFromMap(auth, "chatgpt_plan_type"), "free")) }, func() { item.AccountID = cmp.Or(strFromMap(auth, "chatgpt_account_id"), item.AccountID) },
-		func() {
-			u, okU := auth["chatgpt_user_id"].(string)
-			config.Steps(func() { setVal(okU, &item.UserID, &u); prof, _ = claims["https://api.openai.com/profile"].(M) })
-		}, func() {
-			var em, _v0 = "", false
-			config.Steps(func() { em = strings.TrimSpace(strFromMap(prof, "email")); setVal(em != "", &item.Email, &em) }, func() { _v0 = item.Email == nil || strings.TrimSpace(*item.Email) == "" }, func() { err = iff(_v0, errors.New("access_token 缺少邮箱声明"), nil) })
-		})
-	return err
+func applyTokenClaims(item *Acc) error {
+	return applyTokenClaimsWithDefaultPlan(item, "free")
 }
 func (h *Hub) OAuthStart(email string) MS {
 	rs := func(sz int) string {
@@ -1894,12 +2124,99 @@ func mapItems(value any) ([]M, bool) {
 	config.Steps(func() { raw, ok = value.([]any); out = make([]M, 0, len(raw)) }, func() { each(raw, func(it any) { m, okM := it.(M); do(okM, func() { out = append(out, m) }) }) })
 	return out, ok
 }
-func splitCSV(s string) (out []string) {
-	for p := range strings.SplitSeq(s, ",") {
-		t := strings.TrimSpace(p)
-		do(t != "", func() { out = append(out, t) })
+const maxPlanColumnLength = 1024
+
+var (
+	planIdentifierPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	defaultPlanOptions    = []string{"free", "plus", "team", "pro", "self_serve_business_prolite"}
+)
+
+func NormalizePlans(plans []string) ([]string, error) {
+	if len(plans) == 0 {
+		return nil, errors.New("请至少选择一个订阅等级")
 	}
-	return out
+	result := make([]string, 0, len(plans))
+	seen := make(map[string]bool, len(plans))
+	for _, raw := range plans {
+		value := strings.ToLower(strings.TrimSpace(raw))
+		if !planIdentifierPattern.MatchString(value) {
+			return nil, fmt.Errorf("订阅等级格式不正确: %q", raw)
+		}
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		result = append(result, value)
+	}
+	if len(result) == 0 {
+		return nil, errors.New("请至少选择一个订阅等级")
+	}
+	if len(strings.Join(result, ",")) > maxPlanColumnLength {
+		return nil, errors.New("订阅等级配置过长")
+	}
+	return result, nil
+}
+func NormalizeRoutes(routes []string) ([]string, error) {
+	if len(routes) == 0 {
+		return nil, errors.New("请至少选择一条线路")
+	}
+	result := make([]string, 0, len(routes))
+	seen := make(map[string]bool, len(routes))
+	for _, raw := range routes {
+		value := strings.ToLower(strings.TrimSpace(raw))
+		if value != "web" && value != "codex" {
+			return nil, fmt.Errorf("不支持的线路: %q", raw)
+		}
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		result = append(result, value)
+	}
+	return result, nil
+}
+func SplitPlans(raw string) []string {
+	parts := strings.Split(raw, ",")
+	result := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	for _, part := range parts {
+		value := strings.ToLower(strings.TrimSpace(part))
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		result = append(result, value)
+	}
+	return result
+}
+func SplitRoutes(raw string) []string { return SplitPlans(raw) }
+func (h *Hub) AvailablePlans(ctx Ctx, keys []Key) ([]string, error) {
+	accountTypes, err := h.Repo.AccountTypes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]string, 0, len(defaultPlanOptions)+len(accountTypes))
+	seen := make(map[string]bool, len(defaultPlanOptions)+len(accountTypes))
+	add := func(raw string) {
+		value := strings.ToLower(strings.TrimSpace(raw))
+		if !planIdentifierPattern.MatchString(value) || seen[value] {
+			return
+		}
+		seen[value] = true
+		result = append(result, value)
+	}
+	for _, plan := range defaultPlanOptions {
+		add(plan)
+	}
+	for _, accountType := range accountTypes {
+		add(accountType)
+	}
+	for _, item := range keys {
+		for _, plan := range SplitPlans(item.Plan) {
+			add(plan)
+		}
+	}
+	return result, nil
 }
 func (h *Hub) Authenticate(ctx context.Context, authorization string, touch bool) (Identity, error) {
 	scheme, key, ok := strings.Cut(authorization, " ")
@@ -1920,7 +2237,7 @@ func (h *Hub) Authenticate(ctx context.Context, authorization string, touch bool
 		}
 		var ts atomic.Int64
 		do(ck.lastTouched != nil, func() { ts.Store(ck.lastTouched.Load()) })
-		ck, fresh = cachedKey{item, Identity{item.ID, item.Name, item.Role, splitCSV(item.Plan), splitCSV(item.Route)}, now.Add(30 * time.Second), &ts}, true
+		ck, fresh = cachedKey{item, Identity{item.ID, item.Name, item.Role, SplitPlans(item.Plan), SplitRoutes(item.Route)}, now.Add(30 * time.Second), &ts}, true
 		h.keysMu.Lock()
 		h.keys[key] = ck
 		h.keysMu.Unlock()
@@ -1960,13 +2277,30 @@ func (h *Hub) availableName(ctx Ctx, name, excludeID string) (string, error) {
 	}
 }
 func (h *Hub) CreateUserKey(ctx Ctx, name, key string, plan, route []string) (item Key, err error) {
-	run(&err, func() { err = h.checkUniqueKey(ctx, key, "") }, func() { name, err = h.availableName(ctx, name, "") }, func() {
-		item = Key{ID: newUUID32(), Name: name, Role: "user", Key: key, Plan: strings.Join(plan, ","), Route: strings.Join(route, ","), Enabled: true, CreatedAt: time.Now().UTC()}
+	var normPlans, normRoutes []string
+	run(&err, func() { err = h.checkUniqueKey(ctx, key, "") }, func() { normPlans, err = NormalizePlans(plan) }, func() { normRoutes, err = NormalizeRoutes(route) }, func() { name, err = h.availableName(ctx, name, "") }, func() {
+		item = Key{ID: newUUID32(), Name: name, Role: "user", Key: key, Plan: strings.Join(normPlans, ","), Route: strings.Join(normRoutes, ","), Enabled: true, CreatedAt: time.Now().UTC()}
 	}, func() { err = h.Repo.DB(ctx).Save(&item).Error })
 	return item, err
 }
 func (h *Hub) UpdateUserKey(ctx Ctx, id string, name *string, enabled *bool, key *string, plan, route []string) (item Key, err error) {
-	run(&err, func() { item, err = repository.First[Key](h.Repo.DB(ctx).Where("id = ?", id)) }, func() { err = iff(item.Role != "user", repository.ErrNotFound, nil) }, func() { do(name != nil, func() { item.Name, err = h.availableName(ctx, *name, id) }) }, func() { do(key != nil, func() { err = h.checkUniqueKey(ctx, *key, id); item.Key = *key }) }, func() { do(enabled != nil, func() { item.Enabled = *enabled }) }, func() { setVal(len(plan) > 0, &item.Plan, strings.Join(plan, ",")) }, func() { setVal(len(route) > 0, &item.Route, strings.Join(route, ",")) }, func() { err = h.Repo.DB(ctx).Save(&item).Error; h.keysMu.Lock(); clear(h.keys); h.keysMu.Unlock() })
+	run(&err, func() { item, err = repository.First[Key](h.Repo.DB(ctx).Where("id = ?", id)) }, func() { err = iff(item.Role != "user", repository.ErrNotFound, nil) }, func() { do(name != nil, func() { item.Name, err = h.availableName(ctx, *name, id) }) }, func() { do(key != nil, func() { err = h.checkUniqueKey(ctx, *key, id); item.Key = *key }) }, func() { do(enabled != nil, func() { item.Enabled = *enabled }) }, func() {
+		if plan != nil {
+			var normPlans []string
+			normPlans, err = NormalizePlans(plan)
+			if err == nil {
+				item.Plan = strings.Join(normPlans, ",")
+			}
+		}
+	}, func() {
+		if route != nil {
+			var normRoutes []string
+			normRoutes, err = NormalizeRoutes(route)
+			if err == nil {
+				item.Route = strings.Join(normRoutes, ",")
+			}
+		}
+	}, func() { err = h.Repo.DB(ctx).Save(&item).Error; h.keysMu.Lock(); clear(h.keys); h.keysMu.Unlock() })
 	return item, err
 }
 func (h *Hub) DeleteUserKey(ctx Ctx, id string) error {
@@ -2065,31 +2399,47 @@ func (h *Hub) OverviewCalls(ctx Ctx, period string) (M, error) {
 	})
 }
 func (h *Hub) OverviewSystem(ctx Ctx) M {
-	var errs, memVal, diskVal, self, err, vm, wd, werr = MS(nil), any(nil), any(nil), (*process.Process)(nil), error(nil), (*mem.VirtualMemoryStat)(nil), "", error(nil)
 	h.systemMu.Lock()
 	defer h.systemMu.Unlock()
-	return config.Lazy1(h.sysCache != nil && time.Since(h.sysAt) < 5*time.Second, func() M { return h.sysCache }, func() M {
-		config.Steps(func() { errs = MS{}; self, err = selfProcess() }, func() { setIf(errs, "process", "本进程数据读取失败: "+errStr(err), err != nil) }, func() { vm, err = mem.VirtualMemoryWithContext(ctx) }, func() { setIf(errs, "memory", "内存数据读取失败: "+errStr(err), err != nil) })
-		if err == nil {
-			var proc, procPct any = uint64(0), float64(0)
-			if self != nil {
-				var info, e, _v0 = (*process.MemoryInfoStat)(nil), error(nil), false
-				config.Steps(func() { info, e = self.MemoryInfoWithContext(ctx) }, func() { setIf(errs, "process", "本进程内存读取失败: "+errStr(e), e != nil) }, func() { _v0 = e == nil && vm.Total > 0 }, func() { do(_v0, func() { proc, procPct = info.RSS, float64(info.RSS)/float64(vm.Total)*100 }) })
-			}
-			memVal = M{"total": vm.Total, "used": vm.Used, "available": vm.Available, "percent": vm.UsedPercent, "process": proc, "process_percent": procPct}
-		}
-		config.Steps(func() { wd, werr = os.Getwd() }, func() { setIf(errs, "disk", "运行目录读取失败: "+errStr(werr), werr != nil) })
-		if werr == nil {
-			u, derr := disk.UsageWithContext(ctx, wd)
-			setIf(errs, "disk", "磁盘数据读取失败: "+errStr(derr), derr != nil)
-			do(derr == nil, func() {
-				diskVal = M{"path": u.Path, "total": u.Total, "used": u.Used, "free": u.Free, "percent": u.UsedPercent}
-			})
-		}
-		config.EachM(errs, func(m string, d string) { log.Printf("system metrics %s: %s", m, d) })
-		config.Steps(func() { h.sysAt = time.Now() }, func() { h.sysCache = M{"sampled_at": h.sysAt, "memory": memVal, "disk": diskVal, "errors": errs} })
+	if h.sysCache != nil && time.Since(h.sysAt) < 5*time.Second {
 		return h.sysCache
-	})
+	}
+	errs := MS{}
+	var memVal, diskVal any
+	self, err := selfProcess()
+	if err != nil {
+		errs["process"] = "本进程数据读取失败: " + err.Error()
+	}
+	if vm, merr := mem.VirtualMemoryWithContext(ctx); merr != nil {
+		errs["memory"] = "内存数据读取失败: " + merr.Error()
+	} else if vm != nil {
+		var proc uint64
+		var procPct float64
+		if self != nil {
+			if info, perr := self.MemoryInfoWithContext(ctx); perr != nil {
+				errs["process"] = "本进程内存读取失败: " + perr.Error()
+			} else if info != nil {
+				proc = info.RSS
+				if vm.Total > 0 {
+					procPct = float64(info.RSS) / float64(vm.Total) * 100
+				}
+			}
+		}
+		memVal = M{"total": vm.Total, "used": vm.Used, "available": vm.Available, "percent": vm.UsedPercent, "process": proc, "process_percent": procPct}
+	}
+	if wd, werr := os.Getwd(); werr != nil {
+		errs["disk"] = "运行目录读取失败: " + werr.Error()
+	} else if u, derr := disk.UsageWithContext(ctx, wd); derr != nil {
+		errs["disk"] = "磁盘数据读取失败: " + derr.Error()
+	} else if u != nil {
+		diskVal = M{"path": u.Path, "total": u.Total, "used": u.Used, "free": u.Free, "percent": u.UsedPercent}
+	}
+	for m, d := range errs {
+		log.Printf("system metrics %s: %s", m, d)
+	}
+	h.sysAt = time.Now()
+	h.sysCache = M{"sampled_at": h.sysAt, "memory": memVal, "disk": diskVal, "errors": errs}
+	return h.sysCache
 }
 func NewImageService(r *Repo, cfg *Cfg) *ImageService {
 	return &ImageService{repo: r, config: cfg, root: filepath.Join("data", "images"), fileLock: make(chan struct{}, 1)}
@@ -2119,7 +2469,11 @@ func (s *ImageService) imageFiles(c Ctx) ([]File, error) {
 func (s *ImageService) deleteFile(c Ctx, rel string) error {
 	return s.repo.DB(c).Where("path = ?", rel).Delete(&File{}).Error
 }
-func (s *ImageService) Save(ctx Ctx, data []byte, baseURL string) (out StoredImage, err error) {
+func (s *ImageService) Save(ctx Ctx, data []byte, baseURL string, prompts ...string) (out StoredImage, err error) {
+	prompt := ""
+	if len(prompts) > 0 {
+		prompt = strings.TrimSpace(prompts[0])
+	}
 	var sum, now, rel, st, local, webdav, lp, remote, cleanup, _v0, _v1, _v2, _v3, _v4 = [16]byte{}, time.Time{}, "", config.ImageStorage{}, false, false, "", "", (func())(nil), "", "", "", "", ""
 	config.Steps(func() { sum, now = md5.Sum(data), time.Now(); _v1 = now.Format("2006"); _v2 = now.Format("01") }, func() { _v3 = now.Format("02") }, func() { _v4 = strconv.FormatInt(now.Unix(), 10) + "_" + hex.EncodeToString(sum[:]) + ".png" }, func() { _v0 = filepath.Join(_v1, _v2, _v3, _v4); rel = filepath.ToSlash(_v0) }, func() { st = s.config.Snapshot().Image.Storage; local = st.Mode != "webdav" }, func() { webdav = st.Enabled && (st.Mode == "webdav" || st.Mode == "both") }, func() { cleanup = func() { do(lp != "", func() { _ = os.Remove(lp) }) }; err = ctx.Err() })
 	run(&err, func() { do(local, func() { lp, err = s.path(rel) }) }, func() {
@@ -2132,8 +2486,8 @@ func (s *ImageService) Save(ctx Ctx, data []byte, baseURL string) (out StoredIma
 		})
 	}, func() {
 		var width, height, w, h, ok, mode, item = (*int)(nil), (*int)(nil), 0, 0, false, "", File{}
-		config.Steps(func() { w, h, ok = imageDimensionsBytes(data); do(ok, func() { width, height = &w, &h }) }, func() { mode = storageMode(local, webdav); item = File{}; item.Path = rel; item.Kind = "image" }, func() { item.Name = filepath.Base(rel); item.Date = now.Format("2006-01-02") }, func() { item.Size = int64(len(data)); item.ContentType = "image/png"; item.Storage = mode }, func() { item.Local = local; item.WebDAV = webdav; item.RemoteURL = remote; item.Width = width }, func() { item.Height = height; item.CreatedAt = now.UTC().Format(time.RFC3339) }, func() { err = s.withLock(ctx, func() error { return s.repo.SaveFile(ctx, item) }) }, func() { do(err != nil, cleanup) })
-		out = StoredImage{Rel: rel, URL: strings.TrimSuffix(cmp.Or(st.PublicBaseURL, baseURL+"/images"), "/") + "/" + rel, Storage: mode, Size: int64(len(data)), Width: width, Height: height}
+		config.Steps(func() { w, h, ok = imageDimensionsBytes(data); do(ok, func() { width, height = &w, &h }) }, func() { mode = storageMode(local, webdav); item = File{}; item.Path = rel; item.Kind = "image" }, func() { item.Name = filepath.Base(rel); item.Date = now.Format("2006-01-02") }, func() { item.Size = int64(len(data)); item.ContentType = "image/png"; item.Storage = mode }, func() { item.Local = local; item.WebDAV = webdav; item.RemoteURL = remote; item.Prompt = prompt; item.Width = width }, func() { item.Height = height; item.CreatedAt = now.UTC().Format(time.RFC3339) }, func() { err = s.withLock(ctx, func() error { return s.repo.SaveFile(ctx, item) }) }, func() { do(err != nil, cleanup) })
+		out = StoredImage{Rel: rel, URL: strings.TrimSuffix(cmp.Or(st.PublicBaseURL, strings.TrimRight(baseURL, "/")+"/images"), "/") + "/" + rel, Storage: mode, Size: int64(len(data)), Width: width, Height: height}
 	})
 	return out, err
 }
@@ -2190,7 +2544,7 @@ func (s *ImageService) reconcileLocked(ctx Ctx) (out []File, err error) {
 			err = s.deleteFile(ctx, rel)
 			continue
 		}
-		config.Steps(func() { mode = storageMode(hasLocal, it.WebDAV); _v0 = it.Local != hasLocal || it.Storage != mode }, func() { do(_v0, func() { it.Local, it.Storage = hasLocal, mode; err = s.repo.SaveFile(ctx, it) }) }, func() { out = append(out, it) })
+		config.Steps(func() { mode = storageMode(hasLocal, it.WebDAV); _v0 = it.Local != hasLocal || it.Storage != mode }, func() { do(_v0, func() { it.Local, it.Storage = hasLocal, mode; err = s.repo.UpdateFileStorage(ctx, it) }) }, func() { out = append(out, it) })
 	}
 	setVal(err == nil, &s.synced, true)
 	return iff(err == nil, out, nil), err
@@ -2209,11 +2563,16 @@ func (s *ImageService) List(ctx context.Context, baseURL, query, startDate, endD
 	})
 	cfg := s.config.Snapshot()
 	apiBase, pub := strings.TrimSuffix(cmp.Or(cfg.BaseURL, baseURL), "/"), strings.TrimSuffix(cfg.Image.Storage.PublicBaseURL, "/")
+	needle := strings.ToLower(strings.TrimSpace(query))
 	out := make([]M, 0, len(items))
 	for _, it := range items {
-		if isImagePath(it.Path) && (query == "" || strings.Contains(it.Name, query)) && (startDate == "" || it.Date >= startDate) && (endDate == "" || it.Date <= endDate) {
-			out = append(out, M{"rel": it.Path, "path": it.Path, "kind": it.Kind, "name": it.Name, "date": it.Date, "size": it.Size, "content_type": it.ContentType, "storage": it.Storage, "local": it.Local, "webdav": it.WebDAV, "remote_url": it.RemoteURL, "width": it.Width, "height": it.Height, "created_at": it.CreatedAt, "url": iff(pub != "", pub+"/"+it.Path, apiBase+"/images/"+it.Path), "thumbnail_url": apiBase + "/image-thumbnails/" + it.Path})
+		if !isImagePath(it.Path) || (startDate != "" && it.Date < startDate) || (endDate != "" && it.Date > endDate) {
+			continue
 		}
+		if needle != "" && !strings.Contains(strings.ToLower(it.Name), needle) && !strings.Contains(strings.ToLower(it.Prompt), needle) {
+			continue
+		}
+		out = append(out, M{"rel": it.Path, "path": it.Path, "kind": it.Kind, "name": it.Name, "date": it.Date, "size": it.Size, "content_type": it.ContentType, "storage": it.Storage, "local": it.Local, "webdav": it.WebDAV, "remote_url": it.RemoteURL, "prompt": it.Prompt, "width": it.Width, "height": it.Height, "created_at": it.CreatedAt, "url": iff(pub != "", pub+"/"+it.Path, apiBase+"/images/"+it.Path), "thumbnail_url": apiBase + "/image-thumbnails/" + it.Path})
 	}
 	return out, nil
 }
@@ -2221,19 +2580,55 @@ func (s *ImageService) removeThumb(rel string) {
 	t, e := s.thumbnailPath(rel)
 	do(e == nil, func() { _ = os.Remove(t) })
 }
-func (s *ImageService) Delete(ctx Ctx, rel string) (removed bool, err error) {
+func (s *ImageService) Delete(ctx Ctx, rel string) (bool, error) {
+	return s.deleteImage(ctx, rel, time.Time{})
+}
+func (s *ImageService) deleteImage(ctx Ctx, rel string, cutoff time.Time) (removed bool, err error) {
 	p, err := s.path(rel)
-	run(&err, func() {
-		err = s.withLock(ctx, func() error {
-			var item, ferr, werr = File{}, error(nil), error(nil)
-			config.Steps(func() { removed = os.Remove(p) == nil; item, ferr = s.getFile(ctx, rel) })
-			if ferr == nil && item.WebDAV {
-				var st, _v0 = config.ImageStorage{}, (*gowebdav.Client)(nil)
-				config.Steps(func() { st = s.config.Snapshot().Image.Storage; _v0 = webdavClient(ctx, st) }, func() { werr = _v0.Remove(filepath.ToSlash(filepath.Join(st.WebDAVRootPath, rel))) }, func() { removed = removed || werr == nil })
+	if err != nil {
+		return false, err
+	}
+	err = s.withLock(ctx, func() error {
+		item, ferr := s.getFile(ctx, rel)
+		if ferr != nil && !errors.Is(ferr, repository.ErrNotFound) {
+			return ferr
+		}
+		if cutoff.IsZero() {
+			removed = os.Remove(p) == nil
+		} else if !item.WebDAV || !imageCreatedBefore(item, cutoff) {
+			return nil
+		}
+		if item.WebDAV {
+			settings := s.config.Snapshot().Image
+			keepLocal := false
+			remote := filepath.ToSlash(filepath.Join(settings.Storage.WebDAVRootPath, rel))
+			if !cutoff.IsZero() {
+				if !settings.CleanupWebDAV || settings.RetentionDays <= 0 || settings.Storage.WebDAVURL == "" || !imageCreatedBefore(item, time.Now().AddDate(0, 0, -settings.RetentionDays)) {
+					return nil
+				}
+				if item.RemoteURL != "" && item.RemoteURL != strings.TrimSuffix(settings.Storage.WebDAVURL, "/")+"/"+remote {
+					return nil
+				}
+				if _, serr := os.Stat(p); serr == nil {
+					keepLocal = true
+				} else if !os.IsNotExist(serr) {
+					return serr
+				}
 			}
-			do(werr == nil || removed, func() { s.removeThumb(rel) })
-			return lazy(werr != nil && !removed, func() error { return werr }, lazy(werr == nil || removed, func() error { return s.deleteFile(ctx, rel) }, nil))
-		})
+			if werr := webdavClient(ctx, settings.Storage).Remove(remote); werr != nil {
+				return werr
+			}
+			removed = true
+			if keepLocal {
+				item.Local, item.WebDAV, item.Storage, item.RemoteURL = true, false, "local", ""
+				return s.repo.UpdateFileStorage(ctx, item)
+			}
+		}
+		if err := s.deleteFile(ctx, rel); err != nil {
+			return err
+		}
+		s.removeThumb(rel)
+		return nil
 	})
 	return removed, err
 }
@@ -2278,7 +2673,7 @@ func (s *ImageService) Sync(ctx Ctx) (res map[string]int, err error) {
 						continue
 					}
 					it := localFile(f.rel, f.path, f.info)
-					do(exists, func() { it.ID, it.ContentType, it.CreatedAt = cur.ID, cur.ContentType, cur.CreatedAt })
+					do(exists, func() { it.ID, it.ContentType, it.CreatedAt, it.Prompt = cur.ID, cur.ContentType, cur.CreatedAt, cur.Prompt })
 					rp := filepath.ToSlash(filepath.Join(st.WebDAVRootPath, f.rel))
 					config.Steps(func() { it.Local = true; it.WebDAV = true; it.Storage = "both" }, func() { it.RemoteURL = strings.TrimSuffix(st.WebDAVURL, "/") + "/" + rp })
 					alt(cmp.Or(cl.MkdirAll(filepath.Dir(rp), 0755), cl.Write(rp, data, 0644), s.repo.SaveFile(ctx, it)) != nil, func() { fail++ }, func() { up++ })
@@ -2340,7 +2735,7 @@ func (s *ImageService) dropLocalRecordLocked(ctx Ctx, rel string) {
 	if s.repo != nil {
 		it, err := s.getFile(ctx, rel)
 		if err == nil {
-			alt(it.WebDAV, func() { it.Local, it.Storage = false, "webdav"; _ = s.repo.SaveFile(ctx, it) }, func() { _ = s.deleteFile(ctx, rel) })
+			alt(it.WebDAV, func() { it.Local, it.Storage = false, "webdav"; _ = s.repo.UpdateFileStorage(ctx, it) }, func() { _ = s.deleteFile(ctx, rel) })
 		}
 	}
 }
@@ -2375,34 +2770,75 @@ func (s *ImageService) Cleanup(ctx Ctx, targetMB int64, dryRun bool) (res M, _ e
 	})
 }
 func (s *ImageService) CleanupExpired(ctx Ctx) error {
-	days := s.config.Snapshot().Image.RetentionDays
-	return config.Lazy1(days <= 0, func() error { return nil }, func() error {
-		return s.withLock(ctx, func() (err error) {
-			cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
-			var thumbs []string
-			run(&err, func() { err = os.MkdirAll(s.root, 0755) }, func() {
-				err = filepath.WalkDir(s.root, func(p string, d fs.DirEntry, e error) error {
-					return config.Lazy1(e != nil || d.IsDir(), func() error { return e }, func() error {
-						info, ierr := d.Info()
-						if ierr == nil && info.ModTime().Before(cutoff) && os.Remove(p) == nil {
-							rel, rerr := filepath.Rel(s.root, p)
-							do(rerr == nil && isImagePath(rel), func() { s.dropLocalRecordLocked(ctx, filepath.ToSlash(rel)) })
-						} else if strings.HasSuffix(d.Name(), "_thumbnail.png") {
-							thumbs = append(thumbs, p)
-						}
-						return nil
-					})
-				})
-			}, func() {
-				for _, p := range thumbs {
-					stem := strings.TrimSuffix(p, "_thumbnail.png")
-					do(!slices.ContainsFunc([]string{".png", ".jpg", ".jpeg", ".webp"}, func(ext string) bool { _, e := os.Stat(stem + ext); return e == nil }), func() { _ = os.Remove(p) })
+	if s.config == nil {
+		return nil
+	}
+	settings := s.config.Snapshot().Image
+	if settings.RetentionDays <= 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cutoff := time.Now().Add(-time.Duration(settings.RetentionDays) * 24 * time.Hour)
+	err := s.withLock(ctx, func() (err error) {
+		var thumbs []string
+		run(&err, func() { err = os.MkdirAll(s.root, 0755) }, func() {
+			err = filepath.WalkDir(s.root, func(p string, d fs.DirEntry, e error) error {
+				if e != nil {
+					return e
 				}
-				s.cleanupEmptyDirs()
+				if cerr := ctx.Err(); cerr != nil {
+					return cerr
+				}
+				if d.IsDir() {
+					return nil
+				}
+				info, ierr := d.Info()
+				if ierr == nil && info.ModTime().Before(cutoff) && os.Remove(p) == nil {
+					rel, rerr := filepath.Rel(s.root, p)
+					do(rerr == nil && isImagePath(rel), func() { s.dropLocalRecordLocked(ctx, filepath.ToSlash(rel)) })
+				} else if strings.HasSuffix(d.Name(), "_thumbnail.png") {
+					thumbs = append(thumbs, p)
+				}
+				return nil
 			})
-			return err
+		}, func() {
+			for _, p := range thumbs {
+				stem := strings.TrimSuffix(p, "_thumbnail.png")
+				do(!slices.ContainsFunc([]string{".png", ".jpg", ".jpeg", ".webp"}, func(ext string) bool { _, e := os.Stat(stem + ext); return e == nil }), func() { _ = os.Remove(p) })
+			}
+			s.cleanupEmptyDirs()
 		})
+		return err
 	})
+	if err != nil || !settings.CleanupWebDAV || s.repo == nil {
+		return err
+	}
+	items, err := s.imageFiles(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, item := range items {
+		if cerr := ctx.Err(); cerr != nil {
+			return errors.Join(append(errs, cerr)...)
+		}
+		if !item.WebDAV || !isImagePath(item.Path) || !imageCreatedBefore(item, cutoff) {
+			continue
+		}
+		if _, derr := s.deleteImage(ctx, item.Path, cutoff); derr != nil {
+			errs = append(errs, derr)
+		}
+	}
+	return errors.Join(errs...)
+}
+func imageCreatedBefore(item File, cutoff time.Time) bool {
+	created := fileTime(item.CreatedAt)
+	if created.IsZero() {
+		created, _ = time.ParseInLocation("2006-01-02", item.Date, time.Local)
+	}
+	return !created.IsZero() && created.Before(cutoff)
 }
 func (s *ImageService) path(rel string) (string, error) {
 	p, ok := safeSubpath(s.root, rel)
@@ -2690,56 +3126,84 @@ func (s *TaskService) checkCapacity(ctx Ctx, owner string) error {
 	active, err := s.repo.CountActiveTasks(ctx, owner)
 	return cmp.Or(err, iff(active >= maxActiveTasks, ErrTooManyTasks, nil))
 }
-func (s *TaskService) SubmitImage(ctx Ctx, identity Identity, req ImageRequest, historyID, turnID *int64, kind string) (item Task, err error) {
-	var cfg, r, title = config.RuntimeSettings{}, ([]rune)(nil), ""
-	config.Steps(func() { cfg = s.config.Snapshot() }, func() { req.Model = iff(req.Model == "" || req.Model == "auto", cfg.ImageModelName, req.Model) }, func() { req.BaseURL = cmp.Or(cfg.BaseURL, req.BaseURL) })
+func (s *TaskService) newCallLog(identity Identity, kind, model, prompt string) *CallLog {
+	if s.ai == nil || s.ai.logs == nil {
+		return nil
+	}
 	ep := MS{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[kind]
-	config.Steps(func() { r = []rune(req.Prompt); title = string(r[:min(len(r), 24)]) })
-	run(&err, func() { do(s.config.AIReviewSettings().Enabled, func() { err = s.checkCapacity(ctx, identity.ID) }) }, func() {
-		if s.ai != nil && s.config.MatchSensitiveWord(req.Prompt) == "" {
-			config.Steps(func() { err = s.ai.ReviewImageRequest(ctx, req, nil); req.Reviewed = err == nil })
-			if err != nil && s.ai.logs != nil {
-				s.ai.logs.NewCallLog(identity, ep, req.Model, kind+" ", req.Prompt, time.Now()).Save("调用失败", "failed", M{"error": err.Error()})
-			}
+	return s.ai.logs.NewCallLog(identity, ep, model, kind+" ", prompt, time.Now())
+}
+func (s *TaskService) SubmitImage(ctx Ctx, identity Identity, req ImageRequest, historyID, turnID *int64, kind string) (item Task, err error) {
+	cfg := s.config.Snapshot()
+	req.Model = iff(req.Model == "" || req.Model == "auto", cfg.ImageModelName, req.Model)
+	req.BaseURL = cmp.Or(cfg.BaseURL, req.BaseURL)
+	reviewEnabled := s.config.AIReviewSettings().Enabled
+	if reviewEnabled {
+		if err = s.checkCapacity(ctx, identity.ID); err != nil {
+			return Task{}, err
 		}
-	}, func() {
-		do(historyID != nil, func() {
-			h, e := repository.First[Task](s.repo.DB(ctx).Where("owner_id = ? AND id = ?", identity.ID, *historyID))
-			setVal(e == nil, &title, h.Title)
-		})
-	}, func() {
-		now := time.Now().UTC()
-		item, err = s.enqueue(ctx, Task{OwnerID: identity.ID, HistoryID: historyID, TurnID: turnID, Title: title, Type: kind, Status: "queued", Prompt: req.Prompt, Model: req.Model, Size: req.Size, Quality: req.Quality, OutputCount: req.Count, BaseURL: req.BaseURL, CreatedAt: now, UpdatedAt: now})
-		do(err == nil, func() {
-			task := item
-			go func() {
-				var bctx, started, rnow, callLog, results, rerr, ended, dur, out, u, cerr, _v0 = context.Context(nil), time.Time{}, time.Time{}, (*CallLog)(nil), ([]ImageResult)(nil), error(nil), time.Time{}, 0, ([]TaskRes)(nil), M(nil), error(nil), ""
-				config.Steps(func() { bctx = context.Background(); started = time.Now(); rnow = time.Now().UTC() }, func() { callLog = (*CallLog)(nil); results = []ImageResult(nil) }, func() { task.Status, task.Progress, task.StartedAt, task.UpdatedAt = "running", "", &rnow, rnow }, func() { _, rerr = s.repo.SaveTask(bctx, task) })
-				do(s.ai != nil && s.ai.logs != nil, func() { _v0 = task.Type + " " }, func() { callLog = s.ai.logs.NewCallLog(identity, ep, task.Model, _v0, task.Prompt, started) })
-				alt(rerr == nil && s.ai != nil, func() { results, rerr = s.ai.Images(bctx, req, callLog) }, func() {
-					config.Steps(func() { rerr = cmp.Or(rerr, errors.New("AI service unavailable")) }, func() { callLog.Save("调用失败", "failed", M{"error": rerr.Error()}) })
-				})
-				config.Steps(func() { ended, dur = time.Now().UTC(), int(time.Since(started).Milliseconds()) }, func() { task.EndedAt, task.UpdatedAt, task.DurationMS = &ended, ended, &dur })
-				if rerr != nil {
-					var ie *ImageError
-					do(errors.As(rerr, &ie), func() { task.ConversationID, task.AccountEmail = ie.ConversationID, ie.AccountEmail })
-					config.Steps(func() { task.Status, task.Error, task.Progress = "error", rerr.Error(), "" }, func() { _, _ = s.repo.SaveTask(bctx, task) })
-					return
-				}
-				out = make([]TaskRes, 0, len(results))
-				for i, r := range results {
-					var sz int64
-					do(r.fileRel != "" && s.ai != nil && s.ai.images != nil, func() { f, fe := s.ai.images.getFile(bctx, r.fileRel); setVal(fe == nil, &sz, f.Size) })
-					out = append(out, TaskRes{TaskID: task.ID, Position: i, Type: "image", Name: "image-" + strconv.Itoa(i+1) + ".png", URL: r.URL, RevisedPrompt: r.RevisedPrompt, ContentType: "image/png", Size: sz})
-				}
-				config.Steps(func() { u = ImageUsage(req, results); task.InputTokens = u["input_tokens"].(int) }, func() { task.OutputTokens = u["output_tokens"].(int); task.TotalTokens = u["total_tokens"].(int) }, func() { task.Status = "success"; task.Progress = ""; cerr = s.repo.CompleteTask(bctx, task, out) })
-				if cerr != nil {
-					config.Steps(func() { task.Status, task.Error = "error", cerr.Error(); _, _ = s.repo.SaveTask(bctx, task) })
-				}
-			}()
-		})
-	})
-	return item, err
+	}
+	var callLog *CallLog
+	if reviewEnabled && s.ai != nil && s.config.MatchSensitiveWord(req.Prompt) == "" {
+		callLog = s.newCallLog(identity, kind, req.Model, req.Prompt)
+		if err = s.ai.ReviewImageRequest(ctx, req, callLog); err != nil {
+			callLog.Save("调用失败", "failed", M{"error": err.Error()})
+			return Task{}, err
+		}
+		req.Reviewed = true
+	}
+	r := []rune(req.Prompt)
+	title := string(r[:min(len(r), 24)])
+	if historyID != nil {
+		if h, e := repository.First[Task](s.repo.DB(ctx).Where("owner_id = ? AND id = ?", identity.ID, *historyID)); e == nil {
+			title = h.Title
+		}
+	}
+	now := time.Now().UTC()
+	item, err = s.enqueue(ctx, Task{OwnerID: identity.ID, HistoryID: historyID, TurnID: turnID, Title: title, Type: kind, Status: "queued", Prompt: req.Prompt, Model: req.Model, Size: req.Size, Quality: req.Quality, OutputCount: req.Count, BaseURL: req.BaseURL, CreatedAt: now, UpdatedAt: now})
+	if err != nil {
+		callLog.Save("调用失败", "failed", M{"error": err.Error()})
+		return item, err
+	}
+	task := item
+	go func() {
+		bctx, started, rnow := context.Background(), time.Now(), time.Now().UTC()
+		task.Status, task.Progress, task.StartedAt, task.UpdatedAt = "running", "", &rnow, rnow
+		_, rerr := s.repo.SaveTask(bctx, task)
+		if callLog == nil {
+			callLog = s.newCallLog(identity, task.Type, task.Model, task.Prompt)
+		}
+		var results []ImageResult
+		if rerr == nil && s.ai != nil {
+			results, rerr = s.ai.Images(bctx, req, callLog)
+		} else {
+			rerr = cmp.Or(rerr, errors.New("AI service unavailable"))
+			callLog.Save("调用失败", "failed", M{"error": rerr.Error()})
+		}
+		ended, dur := time.Now().UTC(), int(time.Since(started).Milliseconds())
+		task.EndedAt, task.UpdatedAt, task.DurationMS = &ended, ended, &dur
+		if rerr != nil {
+			var ie *ImageError
+			do(errors.As(rerr, &ie), func() { task.ConversationID, task.AccountEmail = ie.ConversationID, ie.AccountEmail })
+			task.Status, task.Error, task.Progress = "error", rerr.Error(), ""
+			_, _ = s.repo.SaveTask(bctx, task)
+			return
+		}
+		out := make([]TaskRes, 0, len(results))
+		for i, res := range results {
+			var sz int64
+			do(res.fileRel != "" && s.ai != nil && s.ai.images != nil, func() { f, fe := s.ai.images.getFile(bctx, res.fileRel); setVal(fe == nil, &sz, f.Size) })
+			out = append(out, TaskRes{TaskID: task.ID, Position: i, Type: "image", Name: "image-" + strconv.Itoa(i+1) + ".png", URL: res.URL, RevisedPrompt: res.RevisedPrompt, ContentType: "image/png", Size: sz})
+		}
+		u := ImageUsage(req, results)
+		task.InputTokens, task.OutputTokens, task.TotalTokens = u["input_tokens"].(int), u["output_tokens"].(int), u["total_tokens"].(int)
+		task.Status, task.Progress = "success", ""
+		if cerr := s.repo.CompleteTask(bctx, task, out); cerr != nil {
+			task.Status, task.Error = "error", cerr.Error()
+			_, _ = s.repo.SaveTask(bctx, task)
+		}
+	}()
+	return item, nil
 }
 func (s *TaskService) enqueue(ctx Ctx, item Task) (saved Task, err error) {
 	s.submitMu.Lock()

@@ -5,14 +5,36 @@ import { EventSourceParserStream } from "eventsource-parser/stream";
 /* ---------- 请求与登录态 ---------- */
 const SESSION_KEY = "chatgpt2api_session";
 const THEME_KEY = "chatgpt2api_theme";
+const THEME_MODES = ["system", "light", "dark"];
+const THEME_OPTIONS = [
+  { value: "system", label: "跟随系统", icon: "monitor" },
+  { value: "light", label: "浅色", icon: "sun" },
+  { value: "dark", label: "深色", icon: "moon" },
+];
+const colorSchemeQuery = matchMedia("(prefers-color-scheme: dark)");
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clampPage = (p, size, total) => Math.min(Math.max(1, p), Math.max(1, Math.ceil(total / Math.max(1, size))));
 const slicePage = (list, p, size) => { const sp = clampPage(p, size, list.length); return list.slice((sp - 1) * size, sp * size); };
 
-function applyTheme(dark) {
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue("--color-surface").trim();
+function readThemeMode() {
+  try {
+    const stored = localStorage.getItem(THEME_KEY);
+    return THEME_MODES.includes(stored) ? stored : "system";
+  } catch {
+    return "system";
+  }
+}
+
+function applyTheme(mode) {
+  const resolved = mode === "system" ? (colorSchemeQuery.matches ? "dark" : "light") : mode;
+  const root = document.documentElement;
+  root.dataset.theme = resolved;
+  root.dataset.themeMode = mode;
+  root.style.colorScheme = resolved;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", getComputedStyle(root).getPropertyValue("--color-surface").trim());
+  return resolved;
 }
 
 const session = {
@@ -37,7 +59,10 @@ async function send(path, { method = "GET", body, headers = {}, key = session.ge
   }
   if (!res.ok) {
     const p = await res.json().catch(() => ({}));
-    throw new Error(errorText(p.detail) || errorText(p.error) || p.message || `请求失败（${res.status}）`);
+    const error = new Error(errorText(p.detail) || errorText(p.error) || p.message || `请求失败（${res.status}）`);
+    error.status = res.status;
+    error.detail = p.detail;
+    throw error;
   }
   return res;
 }
@@ -75,8 +100,14 @@ const readDataUrl = (file) => new Promise((resolve, reject) => {
   r.onerror = () => reject(r.error);
   r.readAsDataURL(file);
 });
+const isUploadUrl = (url) => typeof url === "string" && url.startsWith("/api/uploads/");
+async function uploadImage(file) {
+  const form = new FormData();
+  form.append("file", file, file.name || "image.png");
+  return api("/api/uploads", { method: "POST", body: form });
+}
 async function urlToFile(url, name) {
-  const blob = await (await fetch(url)).blob();
+  const blob = isUploadUrl(url) ? await api.blob(url) : await (await fetch(url)).blob();
   return new File([blob], name, { type: blob.type });
 }
 function saveBlob(blob, name) {
@@ -104,7 +135,8 @@ async function writeClipboard(text) {
   const el = Object.assign(document.createElement("textarea"), { value: text });
   el.setAttribute("readonly", "");
   Object.assign(el.style, { position: "fixed", opacity: "0" });
-  document.body.append(el);
+  const host = document.activeElement?.closest("dialog[open]") || document.querySelector("dialog[open]") || document.body;
+  host.append(el);
   el.select();
   const ok = document.execCommand("copy");
   el.remove();
@@ -118,7 +150,11 @@ function toast(text, type = "error", icon = "") {
   setTimeout(() => { const idx = store.items.indexOf(item); if (idx >= 0) store.items.splice(idx, 1); }, type === "error" ? 6000 : 4000);
 }
 const confirmDialog = ({ title, text = "", ok = "确认", danger = true }) => new Promise((resolve) => Object.assign(Alpine.store("confirm"), { open: true, title, text, ok, danger, resolve }));
-const lightbox = (images, index) => Object.assign(Alpine.store("lightbox"), { images, index, zoom: false, open: true });
+function lightbox(images, index) {
+  const store = Alpine.store("lightbox");
+  clearTimeout(store._copyTimer);
+  Object.assign(store, { images, index, zoom: false, copied: false, open: true });
+}
 async function copyText(text, el) {
   await writeClipboard(text);
   el.animate([{ background: "var(--color-success-soft)" }, { background: "transparent" }], { duration: 800 });
@@ -141,10 +177,206 @@ customElements.define("ui-icon", class extends HTMLElement {
   attributeChangedCallback() { this.innerHTML = `<svg aria-hidden="true"><use href="#${this.getAttribute("name")}"></use></svg>`; }
 });
 
-function anchor(btn, panel, h) {
+function anchor(btn, panel, h, { align = "left", minWidth = true } = {}) {
   const r = btn.getBoundingClientRect();
-  const above = r.bottom + h > innerHeight && r.top > h;
-  Object.assign(panel.style, { minWidth: `${r.width}px`, left: `${Math.max(8, Math.min(r.left, innerWidth - panel.offsetWidth - 8))}px`, top: above ? "auto" : `${r.bottom + 4}px`, bottom: above ? `${innerHeight - r.top + 4}px` : "auto" });
+  const panelHeight = panel.offsetHeight ? Math.min(h, panel.offsetHeight) : h;
+  const spaceBelow = innerHeight - r.bottom - 8;
+  const spaceAbove = r.top - 8;
+  const above = spaceBelow < panelHeight && spaceAbove > spaceBelow;
+  const buttonWidth = Math.min(r.width, Math.max(0, innerWidth - 16));
+  const width = minWidth ? Math.max(panel.offsetWidth, buttonWidth) : panel.offsetWidth;
+  const rawLeft = align === "right" ? r.right - width : r.left;
+  Object.assign(panel.style, {
+    minWidth: minWidth ? `${buttonWidth}px` : "",
+    left: `${Math.max(8, Math.min(rawLeft, innerWidth - width - 8))}px`,
+    top: above ? "auto" : `${Math.max(8, r.bottom + 4)}px`,
+    bottom: above ? `${Math.max(8, innerHeight - r.top + 4)}px` : "auto",
+  });
+}
+
+/* ---------- Popover 兼容层（Safari < 17 降级） ---------- */
+const supportsPopover = typeof HTMLElement.prototype.showPopover === "function";
+const popoverMeta = new WeakMap();
+const openPopovers = [];
+
+function isPopoverOpen(el) {
+  if (!el) return false;
+  return supportsPopover ? el.matches(":popover-open") : el.hasAttribute("data-popover-open");
+}
+
+function getPopoverType(el) {
+  const attr = el?.getAttribute("popover");
+  if (attr === null || attr === undefined) return null;
+  return attr.toLowerCase() === "manual" ? "manual" : "auto";
+}
+
+function dispatchPopoverEvent(el, type, oldState, newState) {
+  const event = new Event(type, { cancelable: type === "beforetoggle" });
+  event.oldState = oldState;
+  event.newState = newState;
+  return el.dispatchEvent(event);
+}
+
+function hideFallbackPopover(el) {
+  if (!el || !el.hasAttribute("data-popover-open")) return false;
+  dispatchPopoverEvent(el, "beforetoggle", "open", "closed");
+  el.removeAttribute("data-popover-open");
+  const idx = openPopovers.indexOf(el);
+  if (idx !== -1) openPopovers.splice(idx, 1);
+  const meta = popoverMeta.get(el);
+  if (meta?.hostDialog && meta.onDialogClose) {
+    meta.hostDialog.removeEventListener("close", meta.onDialogClose);
+    meta.hostDialog = null;
+    meta.onDialogClose = null;
+  }
+  if (meta?.homeParent) {
+    const parent = meta.homeParent;
+    const ref = meta.homeNextSibling;
+    meta.homeParent = null;
+    meta.homeNextSibling = null;
+    if (el.parentNode !== parent) {
+      if (parent.isConnected || meta.owner === parent) parent.insertBefore(el, ref?.parentNode === parent ? ref : null);
+      else el.remove();
+    }
+  }
+  dispatchPopoverEvent(el, "toggle", "open", "closed");
+  return false;
+}
+
+function showFallbackPopover(el) {
+  if (!el) return false;
+  if (el.hasAttribute("data-popover-open")) return true;
+  if (getPopoverType(el) === "auto") {
+    for (const other of [...openPopovers]) {
+      if (other !== el && getPopoverType(other) === "auto" && !other.contains(el)) hideFallbackPopover(other);
+    }
+  }
+  if (!dispatchPopoverEvent(el, "beforetoggle", "closed", "open")) return false;
+  let meta = popoverMeta.get(el);
+  if (!meta) { meta = {}; popoverMeta.set(el, meta); }
+  const trigger = meta.trigger;
+  const hostDialog = trigger?.closest("dialog[open]") || el.closest("dialog[open]") || null;
+  const targetHost = hostDialog || document.body;
+  if (el.parentNode !== targetHost) {
+    if (!meta.homeParent) {
+      meta.homeParent = meta.owner || el.parentNode;
+      meta.homeNextSibling = el.nextSibling;
+    }
+    targetHost.appendChild(el);
+  }
+  if (hostDialog) {
+    if (meta.hostDialog && meta.onDialogClose) meta.hostDialog.removeEventListener("close", meta.onDialogClose);
+    meta.hostDialog = hostDialog;
+    meta.onDialogClose = () => hideFallbackPopover(el);
+    hostDialog.addEventListener("close", meta.onDialogClose);
+  }
+  el.setAttribute("data-popover-open", "");
+  if (!openPopovers.includes(el)) openPopovers.push(el);
+  dispatchPopoverEvent(el, "toggle", "closed", "open");
+  return true;
+}
+
+function toggleFallbackPopover(el, force) {
+  const open = isPopoverOpen(el);
+  if (force === undefined) return open ? hideFallbackPopover(el) : showFallbackPopover(el);
+  if (force) return open ? true : showFallbackPopover(el);
+  return open ? hideFallbackPopover(el) : false;
+}
+
+function bindPopover(panel, trigger, owner, anchorHeight = 320, anchorOptions = null) {
+  panel.setAttribute("popover", "auto");
+  if (!supportsPopover) popoverMeta.set(panel, { trigger, owner, anchorHeight, anchorOptions });
+}
+
+function updatePopoverTrigger(panel, trigger) {
+  if (supportsPopover || !panel) return;
+  const meta = popoverMeta.get(panel);
+  if (meta) meta.trigger = trigger;
+}
+
+function cleanupPopover(panel) {
+  if (supportsPopover || !panel) return;
+  hideFallbackPopover(panel);
+  const meta = popoverMeta.get(panel);
+  if (meta?.owner && panel.parentNode !== meta.owner) meta.owner.appendChild(panel);
+  else if (!meta?.owner && panel.parentNode) panel.remove();
+}
+
+if (!supportsPopover) {
+  document.documentElement.classList.add("no-popover");
+  Object.defineProperties(HTMLElement.prototype, {
+    showPopover: { configurable: true, writable: true, value() { showFallbackPopover(this); } },
+    hidePopover: { configurable: true, writable: true, value() { hideFallbackPopover(this); } },
+    togglePopover: { configurable: true, writable: true, value(force) { return toggleFallbackPopover(this, force); } },
+  });
+
+  const handleOutsideInteraction = (event) => {
+    if (!openPopovers.length) return;
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    for (const panel of [...openPopovers]) {
+      if (getPopoverType(panel) !== "auto") continue;
+      const meta = popoverMeta.get(panel);
+      const inPanel = path.includes(panel) || (event.target instanceof Node && panel.contains(event.target));
+      const inTrigger = meta?.trigger && (path.includes(meta.trigger) || (event.target instanceof Node && meta.trigger.contains(event.target)));
+      if (!inPanel && !inTrigger) hideFallbackPopover(panel);
+    }
+  };
+  document.addEventListener("pointerdown", handleOutsideInteraction, true);
+  document.addEventListener("click", handleOutsideInteraction, true);
+
+  let recentEscapeDialog = null;
+  let recentEscapeTimer = 0;
+  window.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !openPopovers.length) return;
+    for (let i = openPopovers.length - 1; i >= 0; i--) {
+      const panel = openPopovers[i];
+      if (getPopoverType(panel) !== "auto") continue;
+      const meta = popoverMeta.get(panel);
+      const dialog = meta?.hostDialog || panel.closest("dialog[open]");
+      event.preventDefault();
+      event.stopPropagation();
+      if (dialog) {
+        recentEscapeDialog = dialog;
+        clearTimeout(recentEscapeTimer);
+        recentEscapeTimer = setTimeout(() => { recentEscapeDialog = null; }, 0);
+      }
+      hideFallbackPopover(panel);
+      if (meta?.trigger?.isConnected) meta.trigger.focus({ preventScroll: true });
+      return;
+    }
+  }, true);
+
+  document.addEventListener("cancel", (event) => {
+    if (recentEscapeDialog && event.target === recentEscapeDialog) {
+      event.preventDefault();
+      recentEscapeDialog = null;
+    }
+  }, true);
+
+  const repositionOrClosePopovers = (event) => {
+    if (!openPopovers.length) return;
+    const scrollTarget = event?.type === "scroll" ? event.target : null;
+    for (const panel of [...openPopovers]) {
+      if (scrollTarget && (scrollTarget === panel || (scrollTarget instanceof Node && panel.contains(scrollTarget)))) continue;
+      const meta = popoverMeta.get(panel);
+      const trigger = meta?.trigger;
+      if (!trigger || !trigger.isConnected) { hideFallbackPopover(panel); continue; }
+      const rect = trigger.getBoundingClientRect();
+      const box = trigger.closest(".modal-box") || trigger.closest(".table-wrap");
+      const boxRect = box ? box.getBoundingClientRect() : null;
+      const bounds = {
+        top: Math.max(0, boxRect ? boxRect.top : 0),
+        bottom: Math.min(innerHeight, boxRect ? boxRect.bottom : innerHeight),
+        left: Math.max(0, boxRect ? boxRect.left : 0),
+        right: Math.min(innerWidth, boxRect ? boxRect.right : innerWidth),
+      };
+      const visible = (rect.width > 0 || rect.height > 0) && rect.bottom > bounds.top && rect.top < bounds.bottom && rect.right > bounds.left && rect.left < bounds.right;
+      if (!visible) hideFallbackPopover(panel);
+      else anchor(trigger, panel, meta?.anchorHeight || 320, meta?.anchorOptions || undefined);
+    }
+  };
+  document.addEventListener("scroll", repositionOrClosePopovers, true);
+  window.addEventListener("resize", repositionOrClosePopovers);
 }
 
 customElements.define("ui-model", class extends HTMLElement {
@@ -167,12 +399,25 @@ customElements.define("ui-select", class extends HTMLElement {
     const chev = Object.assign(document.createElement("ui-icon"), { className: "icon-sm text-subtle" });
     chev.setAttribute("name", "chevron-down");
     this.button.append(this.label, chev);
-    this.panel = Object.assign(document.createElement("div"), { className: "dropdown-popover", popover: "auto" });
+    this.panel = Object.assign(document.createElement("div"), { className: "dropdown-popover" });
+    bindPopover(this.panel, this.button, this, 320);
     this.append(this.button, this.panel);
-    this.button.addEventListener("click", () => this.panel.togglePopover() && anchor(this.button, this.panel, 320));
-    new MutationObserver((recs) => recs.some((r) => !this.button.contains(r.target) && !this.panel.contains(r.target)) && this.render()).observe(this, { childList: true, subtree: true, characterData: true, attributeFilter: ["value"] });
+    let wasOpenOnPointerDown = false;
+    this.button.addEventListener("pointerdown", () => { wasOpenOnPointerDown = isPopoverOpen(this.panel); });
+    this.button.addEventListener("click", () => {
+      const skipReopen = wasOpenOnPointerDown;
+      wasOpenOnPointerDown = false;
+      if (skipReopen) { if (isPopoverOpen(this.panel)) this.panel.hidePopover(); return; }
+      if (this.panel.togglePopover()) anchor(this.button, this.panel, 320);
+    });
+    new MutationObserver((recs) => recs.some((r) => {
+      if (this.button.contains(r.target) || this.panel.contains(r.target)) return false;
+      if (r.type === "childList" && [...r.addedNodes, ...r.removedNodes].every((node) => node === this.panel)) return false;
+      return true;
+    }) && this.render()).observe(this, { childList: true, subtree: true, characterData: true, attributeFilter: ["value", "title", "data-meta"] });
     this.render();
   }
+  disconnectedCallback() { cleanupPopover(this.panel); }
   attributeChangedCallback() { if (this.button) this.render(); }
   get value() { return this.#value; }
   set value(v) { this.#value = v; if (this.button) this.render(); }
@@ -187,14 +432,19 @@ customElements.define("ui-select", class extends HTMLElement {
     const vals = Array.isArray(this.#value) ? this.#value : [];
     const sel = (o) => multi ? vals.includes(o.value) : o.value === String(this.#value);
     const cur = this.options.find(sel);
-    this.label.textContent = multi ? this.options.filter(sel).map((o) => o.textContent).join(" · ") || this.getAttribute("placeholder") : cur ? cur.textContent : this.getAttribute("placeholder");
+    const summary = multi ? this.options.filter(sel).map((o) => o.textContent).join(" · ") : cur ? cur.textContent : "";
+    this.label.textContent = summary || this.getAttribute("placeholder") || "";
+    this.button.title = summary || "";
     if (cur && this.hasAttribute("icon")) this.label.prepend(this.icon());
     this.label.classList.toggle("text-subtle", !cur);
     this.button.disabled = this.hasAttribute("disabled");
     this.panel.replaceChildren(...this.options.map((o) => {
-      const it = Object.assign(document.createElement("button"), { type: "button", className: "dropdown-option", textContent: o.textContent });
-      if (this.hasAttribute("icon")) it.prepend(this.icon());
-      if (multi) it.prepend(this.icon("check", "icon-sm dropdown-check"));
+      const it = Object.assign(document.createElement("button"), { type: "button", className: "dropdown-option" });
+      if (o.title) it.title = o.title;
+      if (this.hasAttribute("icon")) it.append(this.icon());
+      if (multi) it.append(this.icon("check", "icon-sm dropdown-check"));
+      it.append(Object.assign(document.createElement("span"), { className: "dropdown-option-label", textContent: o.textContent }));
+      if (o.dataset.meta) it.append(Object.assign(document.createElement("span"), { className: "dropdown-option-meta", textContent: o.dataset.meta }));
       it.setAttribute("aria-selected", sel(o));
       it.addEventListener("click", () => {
         if (multi) {
@@ -247,7 +497,8 @@ customElements.define("ui-date", class extends HTMLElement {
     if (this.button) return;
     this.range = this.getAttribute("mode") === "range";
     this.button = Object.assign(document.createElement("button"), { type: "button" });
-    this.panel = Object.assign(document.createElement("div"), { className: "dropdown-popover date-panel", popover: "auto" });
+    this.panel = Object.assign(document.createElement("div"), { className: "dropdown-popover date-panel" });
+    bindPopover(this.panel, this.button, this, 320);
     this.append(this.button, this.panel);
     this.button.addEventListener("click", (e) => e.target.closest("[data-clear]") ? this.pick(this.range ? [] : "") : this.panel.togglePopover() && anchor(this.button, this.panel, 320));
     this.panel.addEventListener("beforetoggle", (e) => {
@@ -269,6 +520,7 @@ customElements.define("ui-date", class extends HTMLElement {
     });
     this.render();
   }
+  disconnectedCallback() { cleanupPopover(this.panel); }
   get value() { return this.#value; }
   set value(v) { this.#value = v; if (this.button) this.render(); }
   pick(v) {
@@ -322,7 +574,7 @@ Alpine.data("overview", () => {
     init() {
       this.poll("calls", 30000);
       this.poll("system", 5000);
-      this.$watch("$store.app.dark", () => chart && this.calls && this.drawChart());
+      this.$watch("$store.theme.resolved", () => chart && this.calls && this.drawChart());
       this.$watch("period", () => { chart?.destroy(); chart = undefined; this.calls = null; this.modelPage = 1; this.load("calls"); });
     },
     destroy() { gone = true; Object.values(timers).forEach(clearTimeout); chart?.destroy(); chart = undefined; },
@@ -407,7 +659,6 @@ const running = (p) => p.status === "queued" || p.status === "running";
 const imagePart = (t, index, total, ratio) => ({ type: "image_task", task_id: String(t.id), index, total, ratio, status: t.status, progress: t.progress, elapsed_seconds: t.elapsed_seconds, duration_ms: t.duration_ms, url: t.results[0]?.url, size: t.results[0]?.size || 0, error: t.error });
 const userContent = (text, imgs) => imgs.length ? [...(text ? [{ type: "text", text }] : []), ...imgs.map((i) => ({ type: "image_url", image_url: { url: i.url } }))] : text;
 const sizeOf = (s) => s.ratio === "auto" ? "auto" : ratios.find(([v]) => v === s.ratio).slice(1, 3).join("x");
-const fromUrl = async (url, name) => ({ id: uid(), name, url, file: await urlToFile(url, name) });
 const creationModes = [
   { value: "chat", label: "聊天", icon: "message-circle", types: ["chat"] },
   { value: "image", label: "生图", icon: "image", types: ["image"] },
@@ -417,7 +668,8 @@ const recordIcons = { chat: "message-circle", image: "image", speech: "audio-lin
 
 Alpine.data("chat", () => {
   const retrying = new Set();
-  let followed, recorder;
+  const pendingPreviews = new Map();
+  let followed, recorder, selectionSeq = 0, reuseSeq = 0, pendingOps = 0;
   return {
     modes: creationModes, recordIcons, ratios, maxImageCount, countPresets, progressLabels,
     efforts: [["", "默认思考"], ["low", "低思考"], ["medium", "中思考"], ["high", "高思考"], ["xhigh", "超高思考"]],
@@ -425,7 +677,9 @@ Alpine.data("chat", () => {
     formats: [["mp3", "MP3"], ["opus", "Opus"], ["aac", "AAC"], ["flac", "FLAC"], ["wav", "WAV"]],
     mode: "chat", type: "chat", list: [], loaded: {}, activeId: null, models: ["auto"], model: "auto", imageModels: [],
     effort: "", webSearch: false, voice: "cove", format: "mp3", audio: null, recording: false, quota: null,
-    settings: { ratio: "1:1", count: 1 }, input: "", images: [], loading: false, error: "", sideOpen: false, gone: false, polling: new Set(),
+    dynamicScheduling: false, todayImages: null, dailyLimit: 0,
+    settings: { ratio: "1:1", count: 1 }, input: "", images: [], uploading: 0, reusing: false,
+    previews: {}, previewErrors: {}, missingImages: {}, loading: false, busyMap: {}, error: "", sideOpen: false, gone: false, polling: new Set(),
 
     init() {
       api("/v1/models").then((r) => {
@@ -435,60 +689,191 @@ Alpine.data("chat", () => {
       api("/api/conversations").then((r) => (this.list = r)).catch((e) => (this.error = e.message));
       this.loadQuota();
     },
-    destroy() { this.gone = true; recorder?.stream.getTracks().forEach((t) => t.stop()); },
+    destroy() {
+      this.gone = true;
+      recorder?.stream.getTracks().forEach((t) => t.stop());
+      Object.values(this.previews).forEach((url) => URL.revokeObjectURL(url));
+    },
+    get quotaLabel() {
+      if (!this.dynamicScheduling) return this.quota == null ? "剩余 —" : `剩余 ${fmtNumber(this.quota)}`;
+      if (this.todayImages === null) return "今日生图 —";
+      if (this.dailyLimit > 0 && this.quota !== null) return `今日 ${fmtNumber(this.todayImages)} · 剩 ${fmtNumber(this.quota)}`;
+      return `今日生图 ${fmtNumber(this.todayImages)}`;
+    },
     async loadQuota() {
       if (session.get()?.role !== "admin") return;
-      try { this.quota = (await api("/api/accounts/summary")).quota; } catch (e) { toast(e.message); }
+      try {
+        const s = await api("/api/accounts/summary");
+        this.dynamicScheduling = s.scheduling_mode === "dynamic";
+        this.quota = s.quota;
+        this.todayImages = s.today_images ?? 0;
+        this.dailyLimit = s.daily_limit ?? 0;
+      } catch (e) { toast(e.message); }
     },
     get active() { return this.loaded[this.activeId]; },
     get messages() { return this.active ? this.active.messages : []; },
-    get waiting() { return this.loading && this.messages.at(-1)?.role === "user"; },
+    beginOp() { pendingOps++; this.loading = true; },
+    endOp() { pendingOps = Math.max(0, pendingOps - 1); this.loading = pendingOps > 0; },
+    markBusy(id, delta) {
+      if (id == null) return;
+      const next = (this.busyMap[id] || 0) + delta;
+      if (next > 0) this.busyMap = { ...this.busyMap, [id]: next };
+      else { const { [id]: _, ...rest } = this.busyMap; this.busyMap = rest; }
+    },
+    isBusy(id) { return id != null && (Boolean(this.busyMap[id]) || this.polling.has(id)); },
+    get hasBusy() { return this.loading || Object.keys(this.busyMap).length > 0 || this.polling.size > 0; },
+    get waiting() {
+      const busy = this.activeId != null ? this.isBusy(this.activeId) : this.loading;
+      return busy && this.messages.at(-1)?.role === "user";
+    },
     get canSend() {
-      if (this.loading) return false;
+      if (this.loading || this.uploading > 0 || this.reusing) return false;
       return this.mode === "chat" ? Boolean(this.input || this.images.length) : this.type === "transcription" ? Boolean(this.audio) : Boolean(this.input);
     },
     get placeholder() { return { chat: this.webSearch ? "搜索网络并提问" : "输入问题", image: this.images.length ? "描述如何修改参考图" : "描述想要生成的画面", speech: "输入要合成的文本" }[this.type]; },
     get settingsLabel() { return `${this.settings.ratio} · ${this.settings.count} 张`; },
-    setMode(m) { this.mode = m; this.setType(creationModes.find((x) => x.value === m).types[0]); },
+    setMode(m) {
+      if (m !== "image") { reuseSeq++; this.reusing = false; }
+      this.mode = m;
+      this.setType(creationModes.find((x) => x.value === m).types[0]);
+    },
     setType(t) { this.type = t; this.model = t === "image" ? this.imageModels[0] || "gpt-image-2.6" : "auto"; this.webSearch = false; this.error = ""; if (this.mode === "voice") this.images = []; },
     async select(id) {
-      try { this.loaded[id] = await api(`/api/conversations/${id}`); this.activeId = id; this.error = ""; this.sideOpen = false; this.poll(id); }
-      catch (e) { this.error = e.message; }
+      const seq = ++selectionSeq;
+      try {
+        const conversation = await api(`/api/conversations/${id}`);
+        if (this.gone || seq !== selectionSeq || !this.list.some((x) => x.id === id)) return;
+        this.loaded[id] = conversation;
+        this.activeId = id;
+        this.error = "";
+        this.sideOpen = false;
+        this.poll(id);
+      } catch (e) { if (seq === selectionSeq) this.error = e.message; }
     },
-    newRecord() { this.activeId = null; this.error = ""; this.sideOpen = false; },
+    newRecord() { selectionSeq++; this.activeId = null; this.error = ""; this.sideOpen = false; },
     async remove(item) {
+      if (this.isBusy(item.id)) { toast("该记录正在生成中，请稍后再删除", "warning"); return; }
       if (!await confirmDialog({ title: "删除记录", text: `确定删除「${item.title}」吗？`, ok: "删除" })) return;
-      try { await api(`/api/conversations/${item.id}`, { method: "DELETE" }); this.list = this.list.filter((x) => x.id !== item.id); if (this.activeId === item.id) this.activeId = null; }
-      catch (e) { toast(e.message); }
+      if (this.isBusy(item.id)) { toast("该记录正在生成中，请稍后再删除", "warning"); return; }
+      try {
+        await api(`/api/conversations/${item.id}`, { method: "DELETE" });
+        this.list = this.list.filter((x) => x.id !== item.id);
+        delete this.loaded[item.id];
+        if (this.activeId === item.id) { selectionSeq++; this.activeId = null; }
+      } catch (e) { toast(e.message); }
     },
     async clearAll() {
+      if (this.hasBusy) { toast("当前有正在进行的生成任务，请等待完成后再清空", "warning"); return; }
       if (!await confirmDialog({ title: "清空记录", text: "删除全部创作记录，此操作无法撤销。", ok: "全部删除" })) return;
-      try { await api("/api/conversations", { method: "DELETE" }); this.list = []; this.activeId = null; this.sideOpen = false; }
-      catch (e) { toast(e.message); }
+      if (this.hasBusy) return;
+      try {
+        await api("/api/conversations", { method: "DELETE" });
+        selectionSeq++;
+        this.list = [];
+        this.loaded = {};
+        this.activeId = null;
+        this.sideOpen = false;
+      } catch (e) { toast(e.message); }
     },
-    async save(id, changes) { Object.assign(this.loaded[id], changes); await api(`/api/conversations/${id}`, { method: "PATCH", body: changes }); },
+    async save(id, changes) {
+      if (!this.loaded[id]) return;
+      Object.assign(this.loaded[id], changes);
+      await api(`/api/conversations/${id}`, { method: "PATCH", body: changes });
+    },
     async begin(type, model, title, content, extra) {
       const turn = [{ role: "user", content }];
       if (this.active) {
+        const id = this.activeId;
         const messages = [...this.active.messages, ...turn];
-        await this.save(this.activeId, { messages });
-        return { id: this.activeId, messages, turn };
+        await this.save(id, { messages });
+        return { id, messages, turn };
       }
+      const seq = ++selectionSeq;
       const c = await api("/api/conversations", { method: "POST", body: { title: title.slice(0, 30), type, model, messages: turn, extra } });
       this.loaded[c.id] = c;
       this.list.unshift({ id: c.id, title: c.title, type });
-      this.activeId = c.id;
+      if (seq === selectionSeq) this.activeId = c.id;
       return { id: c.id, messages: turn, turn };
     },
+    rememberPreview(url, blob) {
+      if (this.gone) return "";
+      if (!isUploadUrl(url)) return url;
+      if (this.previews[url]) return this.previews[url];
+      const objectUrl = URL.createObjectURL(blob);
+      this.previews[url] = objectUrl;
+      delete this.missingImages[url];
+      delete this.previewErrors[url];
+      return objectUrl;
+    },
+    loadPreview(url) {
+      if (!isUploadUrl(url)) return Promise.resolve(url);
+      if (this.previews[url]) return Promise.resolve(this.previews[url]);
+      if (this.missingImages[url]) return Promise.resolve("");
+      if (pendingPreviews.has(url)) return pendingPreviews.get(url);
+      const task = api.blob(url)
+        .then((blob) => this.gone ? "" : this.rememberPreview(url, blob))
+        .catch((error) => {
+          if (!this.gone && !this.previews[url]) {
+            if (error.status === 404 || error.status === 410) {
+              this.missingImages[url] = true;
+              delete this.previewErrors[url];
+            } else {
+              this.previewErrors[url] = error.message;
+            }
+          }
+          return this.previews[url] || "";
+        })
+        .finally(() => pendingPreviews.delete(url));
+      pendingPreviews.set(url, task);
+      return task;
+    },
+    imageSrc(url) {
+      if (!url || this.previewErrors[url]) return "";
+      if (!isUploadUrl(url)) return url;
+      if (this.previews[url]) return this.previews[url];
+      if (!this.missingImages[url]) this.loadPreview(url);
+      return "";
+    },
+    imageMissing(url) { return Boolean(url && this.missingImages[url]); },
+    previewFailed(url) {
+      if (!url || this.missingImages[url] || this.previewErrors[url]) return;
+      this.previewErrors[url] = "图片预览加载失败";
+      if (this.previews[url]) { URL.revokeObjectURL(this.previews[url]); delete this.previews[url]; }
+    },
+    async normalizeReference(url, name) {
+      const filename = name || "image.png";
+      if (!url) throw new Error("参考图地址为空");
+      if (url.startsWith("data:")) {
+        const file = await urlToFile(url, filename);
+        const uploaded = await uploadImage(file);
+        this.rememberPreview(uploaded.url, file);
+        return { id: uid(), name: filename, url: uploaded.url };
+      }
+      if (isUploadUrl(url)) {
+        const preview = await this.loadPreview(url);
+        if (!preview) throw new Error(this.previewErrors[url] || "参考图已过期或不存在");
+        return { id: uid(), name: filename, url };
+      }
+      return { id: uid(), name: filename, url };
+    },
     async addImages(files) {
+      const picked = [...files];
+      if (!picked.length) return;
+      const seq = reuseSeq;
       this.error = "";
+      this.uploading++;
       try {
-        this.images.push(...await Promise.all([...files].map(async (f) => {
-          if (!f.type.startsWith("image/")) throw new Error(`${f.name} 不是图片文件`);
-          if (f.size > 10 * 1024 * 1024) throw new Error(`${f.name} 超过 10MB`);
-          return { id: uid(), name: f.name, url: await readDataUrl(f), file: f };
-        })));
-      } catch (e) { this.error = e.message; }
+        const imgs = await Promise.all(picked.map(async (f) => {
+          const filename = f.name || "image.png";
+          if (!f.type.startsWith("image/")) throw new Error(`${filename} 不是图片文件`);
+          if (f.size > 10 * 1024 * 1024) throw new Error(`${filename} 超过 10MB`);
+          const uploaded = await uploadImage(f);
+          this.rememberPreview(uploaded.url, f);
+          return { id: uid(), name: filename, url: uploaded.url };
+        }));
+        if (seq === reuseSeq && !this.gone) this.images.push(...imgs);
+      } catch (e) { if (seq === reuseSeq && !this.gone) this.error = e.message; }
+      finally { this.uploading--; }
     },
     paste(e) { if (this.mode !== "voice" && e.clipboardData.files.length) { e.preventDefault(); this.addImages(e.clipboardData.files); } },
     send() {
@@ -498,42 +883,48 @@ Alpine.data("chat", () => {
     async sendChat() {
       const extra = { web_search: this.webSearch, reasoning_effort: this.effort };
       const body = { model: this.model, stream: true, ...(this.effort && { reasoning: { effort: this.effort } }), ...(this.webSearch && { tools: [{ type: "web_search" }] }) };
-      this.loading = true; this.error = "";
+      let busyId = this.active ? this.activeId : null;
+      this.beginOp(); this.markBusy(busyId, 1); this.error = "";
       let id, base, turn, out = "";
       try {
         ({ id, messages: base, turn } = await this.begin("chat", this.model, this.input || "图片提问", userContent(this.input, this.images), extra));
+        if (busyId == null) { busyId = id; this.markBusy(busyId, 1); }
         this.input = ""; this.images = [];
         await api.stream("/v1/responses", { ...body, input: turn }, (ev) => {
-          if (ev.type === "response.output_text.delta") { out += ev.delta; this.loaded[id].messages = [...base, { role: "assistant", content: out }]; }
+          if (ev.type === "response.output_text.delta") { out += ev.delta; if (this.loaded[id]) this.loaded[id].messages = [...base, { role: "assistant", content: out }]; }
         });
         await this.save(id, { messages: [...base, { role: "assistant", content: out }] });
-      } catch (e) { this.error = e.message; if (id && !out) await this.save(id, { messages: [...base, { role: "assistant", content: e.message }] }); }
-      finally { this.loading = false; }
+      } catch (e) { this.error = e.message; if (id && !out) await this.save(id, { messages: [...base, { role: "assistant", content: e.message }] }).catch(() => {}); }
+      finally { this.markBusy(busyId, -1); this.endOp(); }
     },
     async sendSpeech() {
       const { input, voice, format } = this;
-      this.loading = true; this.error = "";
+      let busyId = this.active ? this.activeId : null;
+      this.beginOp(); this.markBusy(busyId, 1); this.error = "";
       let id, base;
       try {
         ({ id, messages: base } = await this.begin("speech", voice, input, input, { voice, format }));
+        if (busyId == null) { busyId = id; this.markBusy(busyId, 1); }
         this.input = "";
         const blob = await api.blob("/v1/audio/speech", { method: "POST", body: { input, voice, response_format: format } });
         await this.save(id, { messages: [...base, { role: "assistant", content: [{ type: "audio", url: await readDataUrl(blob), format }] }] });
-      } catch (e) { this.error = e.message; if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `合成失败：${e.message}` }] }); }
-      finally { this.loading = false; }
+      } catch (e) { this.error = e.message; if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `合成失败：${e.message}` }] }).catch(() => {}); }
+      finally { this.markBusy(busyId, -1); this.endOp(); }
     },
     async sendTranscription() {
       const f = this.audio, form = new FormData();
       form.append("file", f); form.append("model", "gpt-transcribe");
-      this.loading = true; this.error = "";
+      let busyId = this.active ? this.activeId : null;
+      this.beginOp(); this.markBusy(busyId, 1); this.error = "";
       let id, base;
       try {
         ({ id, messages: base } = await this.begin("transcription", "gpt-transcribe", f.name, [{ type: "audio_file", name: f.name, size: f.size }], {}));
+        if (busyId == null) { busyId = id; this.markBusy(busyId, 1); }
         this.audio = null;
         const { text } = await api("/v1/audio/transcriptions", { method: "POST", body: form });
         await this.save(id, { messages: [...base, { role: "assistant", content: text }] });
-      } catch (e) { this.error = e.message; if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `转写失败：${e.message}` }] }); }
-      finally { this.loading = false; }
+      } catch (e) { this.error = e.message; if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `转写失败：${e.message}` }] }).catch(() => {}); }
+      finally { this.markBusy(busyId, -1); this.endOp(); }
     },
     pickAudio(e) { this.audio = e.target.files[0]; this.error = ""; e.target.value = ""; },
     async startRecording() {
@@ -554,82 +945,141 @@ Alpine.data("chat", () => {
     stopRecording() { recorder?.stop(); },
     async submitImage(prompt, model, settings, refs, historyId, turnId) {
       if (!refs.length) return api("/api/tasks/image-generation", { method: "POST", body: { prompt, history_id: historyId, turn_id: turnId, model, size: sizeOf(settings), n: 1 } });
-      const form = new FormData();
-      refs.forEach((i) => form.append("image", i.file));
-      Object.entries({ prompt, model, size: sizeOf(settings), n: 1, ...(historyId && { history_id: historyId }), ...(turnId && { turn_id: turnId }) }).forEach(([k, v]) => form.append(k, v));
-      return api("/api/tasks/image-edit", { method: "POST", body: form });
+      return api("/api/tasks/image-edit", {
+        method: "POST",
+        body: {
+          prompt,
+          ...(historyId && { history_id: historyId }),
+          ...(turnId && { turn_id: turnId }),
+          model,
+          size: sizeOf(settings),
+          n: 1,
+          images: refs.map((i) => ({ url: i.url, filename: i.name })),
+        },
+      });
     },
     async runImageTurn(prompt, model, settings, refs) {
       const norm = { ...settings, count: clampCount(settings.count) };
       const turn = { prompt, model, settings: norm, references: refs.map(({ id, name, url }) => ({ id, name, url })) };
       const extra = { image_settings: turn.settings };
-      this.loading = true; this.error = "";
+      let busyId = this.active ? this.activeId : null;
+      this.beginOp(); this.markBusy(busyId, 1); this.error = "";
       let id, base, parts = [];
       const assistant = (content) => ({ role: "assistant", content, image_turn: turn });
       try {
         ({ id, messages: base } = await this.begin("image", model, prompt, userContent(prompt, refs), extra));
+        if (busyId == null) { busyId = id; this.markBusy(busyId, 1); }
         this.input = ""; this.images = [];
         const first = await this.submitImage(prompt, model, norm, refs);
-        const tasks = [first, ...await Promise.all(Array.from({ length: norm.count - 1 }, () => this.submitImage(prompt, model, norm, refs, first.history_id || first.id, first.turn_id || first.id)))];
-        parts = tasks.map((t, i) => imagePart(t, i + 1, tasks.length, norm.ratio));
-        await this.save(id, { messages: [...base, assistant(parts)], extra: { ...extra, image_task_ids: tasks.map((t) => String(t.id)) } });
+        const historyId = first.history_id || first.id, turnId = first.turn_id || first.id;
+        const rest = await Promise.allSettled(Array.from({ length: norm.count - 1 }, () => this.submitImage(prompt, model, norm, refs, historyId, turnId)));
+        parts = [imagePart(first, 1, norm.count, norm.ratio), ...rest.map((r, i) => {
+          if (r.status === "fulfilled") return imagePart(r.value, i + 2, norm.count, norm.ratio);
+          return { type: "image_task", task_id: uid(), index: i + 2, total: norm.count, ratio: norm.ratio, status: "error", error: r.reason.message, submission: { history_id: historyId, turn_id: turnId } };
+        })];
+        const ids = parts.filter((p) => !p.submission).map((p) => p.task_id);
+        await this.save(id, { messages: [...base, assistant(parts)], extra: { ...extra, image_task_ids: ids } });
         await this.poll(id);
       } catch (e) {
         this.error = e.message;
-        if (id) await this.save(id, { messages: [...base, assistant(parts.length ? parts.map((p) => running(p) ? { ...p, status: "error", error: e.message } : p) : `生成失败：${e.message}`)] });
-      } finally { this.loading = false; }
+        if (id) await this.save(id, { messages: [...base, assistant(parts.length ? parts.map((p) => running(p) ? { ...p, status: "error", error: e.message } : p) : `生成失败：${e.message}`)] }).catch(() => {});
+      } finally { this.markBusy(busyId, -1); this.endOp(); }
     },
     async poll(id) {
       if (this.polling.has(id)) return;
       this.polling.add(id);
+      this.markBusy(id, 1);
       try {
         while (!this.gone) {
-          const ids = this.loaded[id].messages.flatMap((m) => this.parts(m, "image_task")).filter(running).map((p) => p.task_id);
+          const current = this.loaded[id];
+          if (!current) break;
+          const ids = current.messages.flatMap((m) => this.parts(m, "image_task")).filter(running).map((p) => p.task_id);
           if (!ids.length) break;
           await sleep(2000);
-          if (this.gone) break;
-          const found = new Map((await api(`/api/tasks?ids=${ids}`)).items.map((t) => [String(t.id), t]));
-          const messages = this.loaded[id].messages.map((m) => this.parts(m, "image_task").some((p) => found.has(p.task_id)) ? { ...m, content: m.content.map((p) => found.has(p.task_id) ? imagePart(found.get(p.task_id), p.index, p.total, p.ratio) : p) } : m);
+          if (this.gone || !this.loaded[id]) break;
+          const { items, missing_ids = [] } = await api(`/api/tasks?ids=${ids}`);
+          const found = new Map(items.map((t) => [String(t.id), t]));
+          for (const missing of missing_ids) found.set(String(missing), { id: missing, status: "error", error: "任务已过期或不存在", results: [] });
+          const latest = this.loaded[id];
+          if (this.gone || !latest) break;
+          const messages = latest.messages.map((m) => this.parts(m, "image_task").some((p) => found.has(p.task_id)) ? { ...m, content: m.content.map((p) => found.has(p.task_id) ? imagePart(found.get(p.task_id), p.index, p.total, p.ratio) : p) } : m);
           await this.save(id, { messages });
         }
         if (!this.gone) this.loadQuota();
       } catch (e) { if (!this.gone) this.error = e.message; }
-      finally { this.polling.delete(id); }
+      finally { this.polling.delete(id); this.markBusy(id, -1); }
     },
     async retryTask(msgIdx, failed, turn) {
-      if (retrying.has(failed.task_id)) return;
-      retrying.add(failed.task_id);
       const id = this.activeId;
-      this.loading = true; this.error = "";
-      const replace = (tid, p) => this.save(id, { messages: this.loaded[id].messages.map((m, i) => i === msgIdx ? { ...m, content: m.content.map((x) => x.task_id === tid ? p : x) } : m) });
+      if (id == null || !this.loaded[id] || retrying.has(failed.task_id)) return;
+      retrying.add(failed.task_id);
+      this.beginOp(); this.markBusy(id, 1); this.error = "";
+      const replace = (tid, p) => {
+        const record = this.loaded[id];
+        if (!record) return Promise.resolve();
+        return this.save(id, { messages: record.messages.map((m, i) => i === msgIdx ? { ...m, content: m.content.map((x) => x.task_id === tid ? p : x) } : m) });
+      };
       try {
-        const prev = (await api(`/api/tasks?ids=${failed.task_id}`)).items[0];
-        const refs = await Promise.all(turn.references.map((r) => fromUrl(r.url, r.name)));
+        const prev = failed.submission || (await api(`/api/tasks?ids=${failed.task_id}`)).items[0];
+        const refs = turn.references || [];
         let part = imagePart(await this.submitImage(turn.prompt, turn.model, turn.settings, refs, prev?.history_id || prev?.id, prev?.turn_id || prev?.id), failed.index, failed.total, failed.ratio);
         await replace(failed.task_id, part);
-        while (!this.gone && running(part)) {
+        while (!this.gone && running(part) && this.loaded[id]) {
           await sleep(2000);
-          if (this.gone) break;
+          if (this.gone || !this.loaded[id]) break;
           const item = (await api(`/api/tasks?ids=${part.task_id}`)).items[0];
-          if (!item) break;
+          if (!item) { await replace(part.task_id, { ...part, status: "error", error: "任务已过期或不存在" }); break; }
           const next = imagePart(item, failed.index, failed.total, failed.ratio);
           await replace(part.task_id, next);
           part = next;
         }
         if (!this.gone) this.loadQuota();
       } catch (e) { if (!this.gone) this.error = e.message; }
-      finally { retrying.delete(failed.task_id); this.loading = retrying.size > 0; }
+      finally { retrying.delete(failed.task_id); this.markBusy(id, -1); this.endOp(); }
     },
     async reuseTurn(turn) {
-      try { this.setMode("image"); this.images = await Promise.all(turn.references.map((r) => fromUrl(r.url, r.name))); this.input = turn.prompt; this.model = turn.model; this.settings = { ...turn.settings, count: clampCount(turn.settings.count) }; }
-      catch (e) { this.error = e.message; }
+      const seq = ++reuseSeq;
+      this.error = "";
+      this.setMode("image");
+      this.input = turn.prompt;
+      this.model = turn.model;
+      this.settings = { ...turn.settings, count: clampCount(turn.settings.count) };
+      const refs = turn.references || [];
+      this.images = [];
+      this.reusing = refs.length > 0;
+      if (!this.reusing) return;
+      try {
+        const results = await Promise.allSettled(refs.map((r) => this.normalizeReference(r.url, r.name)));
+        if (this.gone || seq !== reuseSeq) return;
+        const imgs = results.filter((x) => x.status === "fulfilled").map((x) => x.value);
+        this.images = [...imgs, ...this.images];
+        const failed = results.filter((x) => x.status === "rejected");
+        if (failed.length) this.error = `${failed.length} 张参考图加载失败，${failed[0].reason.message}`;
+      } finally { if (seq === reuseSeq) this.reusing = false; }
     },
     async addToEdit(url, name, turn) {
+      this.error = "";
+      if (this.mode === "voice" || turn) this.setMode("image");
+      if (turn) { this.model = turn.model; this.settings = { ...turn.settings, count: clampCount(turn.settings.count) }; }
+      const seq = reuseSeq;
+      this.uploading++;
       try {
-        if (this.mode === "voice" || turn) this.setMode("image");
-        this.images.push(await fromUrl(url, name));
-        if (turn) { this.model = turn.model; this.settings = { ...turn.settings, count: clampCount(turn.settings.count) }; }
-      } catch (e) { this.error = e.message; }
+        const image = await this.normalizeReference(url, name);
+        if (seq === reuseSeq && !this.gone) this.images.push(image);
+      } catch (e) { if (seq === reuseSeq && !this.gone) this.error = e.message; }
+      finally { this.uploading--; }
+    },
+    openMessageImages(message, imageIndex) {
+      const ps = this.parts(message, "image_url");
+      const target = ps[imageIndex]?.image_url?.url;
+      const items = ps
+        .map((x) => x.image_url?.url)
+        .filter((url) => url && !this.imageMissing(url))
+        .map((url) => ({ url, src: this.imageSrc(url) }))
+        .filter((x) => x.src);
+      if (!items.length) return;
+      const targetIndex = Math.max(0, items.findIndex((x) => x.url === target));
+      lightbox(items.map(({ src }) => ({ src })), targetIndex);
     },
     setCount(c) { this.settings.count = clampCount(c); },
     inputCount(e) {
@@ -644,7 +1094,7 @@ Alpine.data("chat", () => {
     setRatio(r) { this.settings.ratio = r; },
     text: (m) => typeof m.content === "string" ? m.content : m.content.filter((p) => p.type === "text").map((p) => p.text).join(""),
     parts: (m, t) => Array.isArray(m.content) ? m.content.filter((p) => p.type === t) : [],
-    openImage(m, p) { const done = this.parts(m, "image_task").filter((x) => x.url); lightbox(done.map((x) => ({ src: x.url })), done.indexOf(p)); },
+    openImage(m, p) { const done = this.parts(m, "image_task").filter((x) => x.url); const prompt = m.image_turn?.prompt || ""; lightbox(done.map((x) => ({ src: x.url, prompt })), done.indexOf(p)); },
     turnMeta: (t) => `${t.model} · ${t.settings.ratio} · ${t.settings.count} 张`,
     taskMeta: (p) => p.status === "success" ? `${(p.duration_ms / 1000).toFixed(1)}s` : p.status === "running" ? `${p.elapsed_seconds.toFixed(1)}s` : p.status === "error" ? "生成失败" : "等待中",
     lightbox,
@@ -675,12 +1125,24 @@ const accountOf = (r) => r && (r.access_token || r.accessToken) ? { ...r, access
 
 Alpine.data("accounts", () => {
   const timers = {};
-  let gone = false, accSeq = 0;
+  const isAccountNotFoundError = (error) => error?.status === 404 || /账号不存在/.test(error?.message || "");
+  let gone = false, accSeq = 0, lastLoadedAt = 0, lastAutoRefreshAt = 0;
+  let onVisibilityChange = null, onWindowFocus = null;
+  let actionMenuEl = null, actionMenuTrigger = null, onActionMenuViewportChange = null;
+  let skipActionMenuToggleKey = "", skipActionMenuToggleAt = 0;
   return {
-    tab: "accounts", statuses: { 正常: "badge-success", 限流: "badge-warning", 异常: "badge-error", 禁用: "badge-neutral" }, jobStatus: JOB_STATUS, importOptions: IMPORT_OPTIONS,
-    summary: null, items: [], types: [], total: 0, page: 1, size: 10, query: "", type: "", status: "", loading: true, selected: [], busy: null,
+    tab: "accounts",
+    statuses: { 正常: "badge-success", 限流: "badge-warning", 生图冷却: "badge-warning", 上传冷却: "badge-warning", 达日上限: "badge-warning", 异常: "badge-error", 禁用: "badge-neutral" },
+    schedulingMode: "static",
+    get dynamic() { return this.schedulingMode === "dynamic"; },
+    get filterStatuses() { return this.dynamic ? Object.keys(this.statuses) : ["正常", "限流", "异常", "禁用"]; },
+    get editStatuses() { return this.dynamic ? ["正常", "异常", "禁用"] : this.filterStatuses; },
+    jobStatus: JOB_STATUS, importOptions: IMPORT_OPTIONS,
+    summary: null, items: [], types: [], total: 0, page: 1, size: 10, query: "", type: "", status: "", loading: true, selected: [], busy: "",
     models: { open: false, loading: false, items: [] }, detail: null, detailTab: "info",
-    edit: { open: false, account: null, status: "", proxy: "", saving: false, testing: false },
+    actionMenuKey: "", actionMenuFallback: null, rowActionBusy: {}, memoryStates: {},
+    batch: { open: false, action: "", title: "", running: false, total: 0, done: 0, succeeded: 0, failed: 0, rows: [] },
+    edit: { open: false, account: null, original: null, status: "", quota: 0, proxy: "", saving: false, testing: false },
     imp: { open: false, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false },
     pools: null, servers: null, syncing: "",
     sourceForm: { open: false, kind: "cpa", id: "", name: "", base_url: "", secret: "", auth: "password", email: "", password: "", api_key: "", group_id: "", show: false, groups: null, loadingGroups: false, saving: false },
@@ -688,45 +1150,176 @@ Alpine.data("accounts", () => {
 
     init() {
       this.loadAccounts();
-      this.$watch("tab", (t) => { Object.values(timers).forEach(clearTimeout); t === "accounts" ? this.loadAccounts() : this.loadSources(t); });
-      ["query", "type", "status"].forEach((k) => this.$watch(k, () => { this.page = 1; this.loadAccounts(); }));
+      this.$watch("tab", (t) => { this.closeActionMenu(); t === "accounts" ? this.loadAccounts() : this.loadSources(t); });
+      ["query", "type", "status"].forEach((k) => this.$watch(k, () => { this.closeActionMenu(); this.page = 1; this.loadAccounts(); }));
+      onVisibilityChange = () => { if (!document.hidden) this.triggerForegroundRefresh("visibility"); };
+      onWindowFocus = () => { this.triggerForegroundRefresh("focus"); };
+      onActionMenuViewportChange = (event) => {
+        if (!actionMenuEl || !isPopoverOpen(actionMenuEl)) return;
+        const scrollTarget = event?.type === "scroll" ? event.target : null;
+        if (scrollTarget && (scrollTarget === actionMenuEl || (scrollTarget instanceof Node && actionMenuEl.contains(scrollTarget)))) return;
+        if (!actionMenuTrigger || !actionMenuTrigger.isConnected) { this.closeActionMenu(); return; }
+        const rect = actionMenuTrigger.getBoundingClientRect();
+        const clip = actionMenuTrigger.closest(".table-wrap") || actionMenuTrigger.closest(".main");
+        const clipRect = clip ? clip.getBoundingClientRect() : null;
+        const visible = (rect.width > 0 || rect.height > 0)
+          && rect.bottom > Math.max(0, clipRect ? clipRect.top : 0)
+          && rect.top < Math.min(innerHeight, clipRect ? clipRect.bottom : innerHeight)
+          && rect.right > Math.max(0, clipRect ? clipRect.left : 0)
+          && rect.left < Math.min(innerWidth, clipRect ? clipRect.right : innerWidth);
+        if (!visible) this.closeActionMenu();
+        else this.positionActionMenu();
+      };
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      window.addEventListener("focus", onWindowFocus);
+      document.addEventListener("scroll", onActionMenuViewportChange, true);
+      window.addEventListener("resize", onActionMenuViewportChange);
     },
-    destroy() { gone = true; Object.values(timers).forEach(clearTimeout); },
+    destroy() {
+      gone = true;
+      this.closeActionMenu();
+      Object.values(timers).forEach(clearTimeout);
+      if (onVisibilityChange) { document.removeEventListener("visibilitychange", onVisibilityChange); onVisibilityChange = null; }
+      if (onWindowFocus) { window.removeEventListener("focus", onWindowFocus); onWindowFocus = null; }
+      if (onActionMenuViewportChange) {
+        document.removeEventListener("scroll", onActionMenuViewportChange, true);
+        window.removeEventListener("resize", onActionMenuViewportChange);
+        onActionMenuViewportChange = null;
+      }
+      actionMenuEl = null;
+    },
+    canAutoRefresh() {
+      return !gone && !document.hidden && this.tab === "accounts" && !this.loading && !this.busy && !this.hasRowActionBusy
+        && !this.actionMenuKey && !this.batch.running && !this.edit.open && !this.edit.saving && !this.imp.open && !this.imp.submitting
+        && !this.sourceForm.open && !this.browser.open && !Alpine.store("confirm").open;
+    },
+    triggerForegroundRefresh(source) {
+      if (!this.canAutoRefresh()) return;
+      const now = Date.now();
+      if (source === "focus") { if (now - lastAutoRefreshAt < 2000 || now - lastLoadedAt < 2000) return; }
+      else if (now - lastAutoRefreshAt < 500) return;
+      lastAutoRefreshAt = now;
+      this.loadAccounts({ silent: true, keepSelection: true });
+    },
+    sameAccount(a, b) {
+      if (!a || !b) return false;
+      if (a.access_token && b.access_token && a.access_token === b.access_token) return true;
+      return Boolean(a.email && b.email && a.email === b.email);
+    },
+    findAccount(items, target) { return Array.isArray(items) && target ? items.find((x) => this.sameAccount(x, target)) || null : null; },
+    closeModalsForAccount(account) {
+      if (!account) return;
+      if (this.actionMenuAccount && this.sameAccount(this.actionMenuAccount, account)) this.closeActionMenu();
+      if (this.detail && this.sameAccount(this.detail, account)) this.detail = null;
+      if (this.edit.open && this.edit.account && this.sameAccount(this.edit.account, account)) { this.edit.open = false; this.edit.account = null; }
+    },
 
-    async loadAccounts() {
+    async loadAccounts({ silent = false, keepSelection = false } = {}) {
       const id = ++accSeq;
-      this.loading = true;
+      if (!silent) this.loading = true;
       const params = new URLSearchParams({ page: this.page, page_size: this.size, query: this.query, type: this.type, status: this.status });
       try {
-        const [summary, data] = await Promise.all([api("/api/accounts/summary"), api(`/api/accounts?${params}`)]);
+        let [summary, data] = await Promise.all([api("/api/accounts/summary"), api(`/api/accounts?${params}`)]);
         if (gone || id !== accSeq) return;
-        if (data.total > 0 && !data.items.length && this.page > 1) { this.page = clampPage(this.page, this.size, data.total); return this.loadAccounts(); }
-        Object.assign(this, { summary, items: data.items, types: data.types, total: data.total, selected: [] });
-      } catch (e) { if (!gone && id === accSeq) toast(e.message); }
-      finally { if (id === accSeq) this.loading = false; }
+        if (data.total === 0 && this.page > 1) this.page = 1;
+        else if (this.page > 1 && data.items.length === 0 && data.total > 0) {
+          this.page = clampPage(this.page, this.size, data.total);
+          const fallbackParams = new URLSearchParams({ page: this.page, page_size: this.size, query: this.query, type: this.type, status: this.status });
+          data = await api(`/api/accounts?${fallbackParams}`);
+          if (gone || id !== accSeq) return;
+        }
+        let nextSelected = [];
+        if (keepSelection && this.selected.length) {
+          const prevByToken = new Map(this.items.map((x) => [x.access_token, x]));
+          const currentTokens = new Set(data.items.map((x) => x.access_token));
+          const currentByEmail = new Map(data.items.filter((x) => x.email).map((x) => [x.email, x]));
+          for (const token of this.selected) {
+            if (currentTokens.has(token)) { if (!nextSelected.includes(token)) nextSelected.push(token); }
+            else {
+              const rotated = prevByToken.get(token)?.email ? currentByEmail.get(prevByToken.get(token).email) : null;
+              if (rotated && !nextSelected.includes(rotated.access_token)) nextSelected.push(rotated.access_token);
+            }
+          }
+        }
+        this.schedulingMode = data.scheduling_mode ?? summary.scheduling_mode ?? "static";
+        if (this.status && !this.filterStatuses.includes(this.status)) { this.status = ""; return; }
+        Object.assign(this, { summary, items: data.items, types: data.types, total: data.total, selected: nextSelected });
+        lastLoadedAt = Date.now();
+        for (const row of this.batch.rows) { const m = this.findAccount(data.items, row.account); if (m) row.account = m; }
+        const openTargets = [];
+        if (this.detail) openTargets.push({ kind: "detail", account: this.detail });
+        if (this.edit.open && this.edit.account) openTargets.push({ kind: "edit", account: this.edit.account });
+        const missingTargets = [];
+        for (const t of openTargets) {
+          const m = this.findAccount(data.items, t.account);
+          if (m) { if (t.kind === "detail") this.detail = m; else if (this.edit.open) this.edit.account = m; }
+          else missingTargets.push(t);
+        }
+        if (missingTargets.length) {
+          const noFilter = !this.query && !this.type && !this.status;
+          if (summary.total === 0 || (noFilter && data.items.length >= data.total)) {
+            missingTargets.forEach((t) => this.closeModalsForAccount(t.account));
+          } else {
+            const verified = new Map();
+            for (const t of missingTargets) {
+              const email = t.account?.email;
+              if (!email) continue;
+              if (!verified.has(email)) {
+                try {
+                  const lookup = await api(`/api/accounts?${new URLSearchParams({ page: 1, page_size: 20, query: email, type: "", status: "" })}`);
+                  if (gone || id !== accSeq) return;
+                  verified.set(email, lookup);
+                } catch { verified.set(email, null); }
+              }
+              const lookup = verified.get(email);
+              if (!lookup) continue;
+              const m = this.findAccount(lookup.items, t.account);
+              if (m) {
+                if (t.kind === "detail" && this.detail && this.sameAccount(this.detail, t.account)) this.detail = m;
+                else if (t.kind === "edit" && this.edit.open && this.edit.account && this.sameAccount(this.edit.account, t.account)) this.edit.account = m;
+              } else if (lookup.total <= lookup.items.length) this.closeModalsForAccount(t.account);
+            }
+          }
+        }
+      } catch (e) { if (!gone && id === accSeq && !silent) toast(e.message); }
+      finally { if (!gone && id === accSeq) this.loading = false; }
     },
     get metrics() {
-      const { total, active, limited, abnormal, disabled, quota, inflight } = this.summary;
+      const { total, active, limited, abnormal, disabled, quota, inflight, today_images = 0, daily_limit = 0 } = this.summary;
       return [
         { label: "账号总数", icon: "users-round", value: total, meta: `禁用 ${disabled}` },
-        { label: "正常账号", icon: "circle-check", value: active, meta: `限流 ${limited} · 异常 ${abnormal}` },
-        { label: "剩余额度", icon: "coins", value: quota, meta: "全部账号合计" },
+        { label: this.dynamic ? "可用账号" : "正常账号", icon: "circle-check", value: active, meta: `${this.dynamic ? "冷却/受限" : "限流"} ${limited} · 异常 ${abnormal}` },
+        this.dynamic
+          ? { label: "今日生图", icon: "coins", value: today_images, meta: daily_limit > 0 ? `单号软上限 ${daily_limit} 张/日` : "不限张数 · 动态冷却" }
+          : { label: "剩余额度", icon: "coins", value: quota, meta: "正常账号合计" },
         { label: "进行中", icon: "activity", value: inflight, meta: "正在生成的图片" },
       ];
     },
     get detailInfoRows() {
       const d = this.detail;
       if (!d) return [];
+      const st = d.effective_status || d.status;
+      const mem = this.memoryState(d);
       return [
         { label: "用户 ID", copy: d.user_id, text: "—" },
         { label: "账号 ID", copy: d.account_id, text: "—" },
         { label: "类型", badges: [{ text: d.type, cls: "badge-info" }] },
         { label: "线路", badges: [...(d.is_codex ? [{ text: "Codex" }] : []), { text: "Web" }] },
-        { label: "状态", badges: [{ text: d.status, cls: this.statuses[d.status] }] },
+        { label: "状态", badges: [{ text: st, cls: this.statuses[st] || "badge-neutral" }], action: "clearCooldown" },
+        { label: "记忆状态", badges: [{ text: this.memoryBadgeText(d), cls: this.memoryBadgeClass(d) }], meta: mem?.checkedAt ? `更新于 ${fmtTime(mem.checkedAt)}` : "" },
         { label: "账号代理", text: d.proxy || "使用全局代理" },
-        { label: "额度", text: `剩余 ${Math.max(0, d.remaining)} / 总计 ${Math.max(0, d.quota)}`, cls: "num" },
+        ...(this.dynamic
+          ? [{ label: "今日生图", text: this.dailyText(d), cls: "num" }]
+          : [
+              { label: "额度", text: `剩余 ${fmtNumber(Math.max(0, d.remaining))} / 总计 ${fmtNumber(Math.max(0, d.quota))}`, cls: "num" },
+              { label: "恢复时间", text: fmtTime(d.reset_after), cls: "num" },
+            ]),
         { label: "调用", text: `成功 ${d.success} · 失败 ${d.fail} · 进行中 ${d.image_inflight}`, cls: "num" },
-        { label: "恢复时间", text: fmtTime(d.reset_after), cls: "num" },
+        ...(this.dynamic ? [
+          { label: "生图冷却截止", text: d.image_cooldown_until ? `${fmtTime(d.image_cooldown_until)} (${this.resetText(d.image_cooldown_until)})` : "—", cls: "num" },
+          { label: "上传冷却截止", text: d.upload_cooldown_until ? `${fmtTime(d.upload_cooldown_until)} (${this.resetText(d.upload_cooldown_until)})` : "—", cls: "num" },
+          { label: "冷却原因", text: d.cooldown_reason || "—" },
+        ] : []),
         { label: "最后使用", text: fmtTime(d.last_used_at), cls: "num" },
         { label: "最后刷新", text: fmtTime(d.last_refresh_at), cls: "num" },
         { label: "创建时间", text: fmtTime(d.created_at), cls: "num" },
@@ -743,30 +1336,281 @@ Alpine.data("accounts", () => {
     mask: (v) => !v ? "—" : v.length <= 42 ? `${v.slice(0, 6)}…${v.slice(-4)}` : `${v.slice(0, 28)}…${v.slice(-14)}`,
 
     async remove(tokens, title) {
+      const targetTokens = [...tokens];
+      if (!targetTokens.length) return;
       if (!await confirmDialog({ title, text: "删除后无法恢复。", ok: "删除" })) return;
+      const targetAccounts = targetTokens.map((token) => this.items.find((x) => x.access_token === token) || { access_token: token });
       this.busy = "delete";
-      try { await api("/api/accounts", { method: "DELETE", body: { tokens } }); await this.loadAccounts(); }
-      catch (e) { toast(e.message); } finally { this.busy = null; }
+      try {
+        await api("/api/accounts", { method: "DELETE", body: { tokens: targetTokens } });
+        targetAccounts.forEach((a) => this.closeModalsForAccount(a));
+      } catch (e) { toast(e.message); }
+      finally { try { await this.loadAccounts({ silent: true }); } finally { this.busy = ""; } }
     },
     async queryAll() {
       this.busy = "quota";
       try {
         const d = await api("/api/accounts/quota", { method: "POST" });
-        if (d.errors.length) toast(`${d.queried} 个账号已更新，${d.errors.length} 个失败：${d.errors[0].error}`);
-        await this.loadAccounts();
-      } catch (e) { toast(e.message); } finally { this.busy = null; }
+        if (d.errors?.length) toast(`${d.queried} 个账号已更新，${d.errors.length} 个失败：${d.errors[0].error}`);
+        else toast(d.queried ? `已刷新全部 ${d.queried} 个账号` : "没有可刷新的账号", d.queried ? "success" : "info");
+      } catch (e) { toast(e.message); }
+      finally { try { await this.loadAccounts({ silent: true }); } finally { this.busy = ""; } }
+    },
+    hasCooldown(account) { return this.dynamic && Boolean(account && (account.image_cooldown_until || account.upload_cooldown_until)); },
+    dailyText(account) {
+      if (!account) return "—";
+      const used = Math.max(0, account.daily_image_count || 0);
+      return account.daily_image_limit > 0 ? `${used} / ${account.daily_image_limit}` : `${used} 张`;
+    },
+    cooldownText(account) {
+      if (!account) return "";
+      const parts = [];
+      if (account.image_cooldown_until) parts.push(`生图 ${this.resetText(account.image_cooldown_until)}`);
+      if (account.upload_cooldown_until) parts.push(`上传 ${this.resetText(account.upload_cooldown_until)}`);
+      return parts.join(" · ");
+    },
+    cooldownTip(account) {
+      if (!account) return "";
+      const lines = [];
+      if (account.image_cooldown_until) lines.push(`生图冷却至 ${fmtTime(account.image_cooldown_until)}`);
+      if (account.upload_cooldown_until) lines.push(`上传冷却至 ${fmtTime(account.upload_cooldown_until)}`);
+      if (account.cooldown_reason) lines.push(account.cooldown_reason);
+      return lines.join("；");
+    },
+    async clearCooldown(account) {
+      if (!this.hasCooldown(account)) return;
+      this.busy = account.access_token;
+      try {
+        const data = await api("/api/accounts/cooldown/clear", { method: "POST", body: { access_token: account.access_token } });
+        this.syncAccountItem(account.access_token, data.item);
+        toast("已解除该账号冷却", "info");
+      } catch (e) {
+        if (isAccountNotFoundError(e)) this.closeModalsForAccount(account);
+        toast(e.message);
+      } finally { try { await this.loadAccounts({ silent: true, keepSelection: true }); } finally { this.busy = ""; } }
     },
     async refreshQuota(acc) {
+      if (!acc) return;
       this.busy = acc.access_token;
-      try { await api("/api/accounts/quota/refresh", { method: "POST", body: { access_token: acc.access_token } }); await this.loadAccounts(); }
-      catch (e) { toast(e.message); } finally { this.busy = null; }
+      try {
+        const data = await api("/api/accounts/quota/refresh", { method: "POST", body: { access_token: acc.access_token } });
+        const item = data.item || acc;
+        this.syncAccountItem(acc.access_token, data.item);
+        const status = item.effective_status || item.status || "";
+        const summary = [status, item.type].filter(Boolean).join(" · ");
+        const text = this.dynamic ? "已刷新状态与套餐" : `剩余额度 ${fmtNumber(Math.max(0, item.remaining))}`;
+        toast([text, summary].filter(Boolean).join(" · "), "success");
+      } catch (e) {
+        if (isAccountNotFoundError(e)) this.closeModalsForAccount(acc);
+        toast(e.message);
+      } finally { try { await this.loadAccounts({ silent: true, keepSelection: true }); } finally { this.busy = ""; } }
+    },
+    accountKey(account) { return account?.email || account?.access_token || ""; },
+    get actionMenuAccount() { return this.actionMenuKey ? (this.items.find((x) => this.accountKey(x) === this.actionMenuKey) || this.actionMenuFallback) : null; },
+    get hasRowActionBusy() { return Object.keys(this.rowActionBusy).length > 0; },
+    isActionMenuOpen(account) { const key = this.accountKey(account); return Boolean(key && this.actionMenuKey === key); },
+    isRowActionBusy(account) { const key = this.accountKey(account); return Boolean(key && this.rowActionBusy[key]); },
+    rowActionBusyText(account) {
+      return { "memory-query": "正在查询记忆…", "memory-on": "正在开启记忆…", "memory-off": "正在关闭记忆…", "clear-conversations": "正在清空聊天记录…" }[this.rowActionBusy[this.accountKey(account)]] || "正在执行…";
+    },
+    setRowActionBusy(key, action) { if (key) this.rowActionBusy = { ...this.rowActionBusy, [key]: action }; },
+    clearRowActionBusy(key) {
+      if (!key || !this.rowActionBusy[key]) return;
+      const next = { ...this.rowActionBusy };
+      delete next[key];
+      this.rowActionBusy = next;
+    },
+    registerActionMenu(el) {
+      if (!el || actionMenuEl === el) return;
+      actionMenuEl = el;
+      bindPopover(el, null, null, 220, { align: "right", minWidth: false });
+      el.addEventListener("toggle", (event) => {
+        if (event.newState === "closed" && !isPopoverOpen(el)) { this.actionMenuKey = ""; this.actionMenuFallback = null; actionMenuTrigger = null; }
+      });
+    },
+    positionActionMenu() { if (actionMenuEl && actionMenuTrigger && isPopoverOpen(actionMenuEl)) anchor(actionMenuTrigger, actionMenuEl, 220, { align: "right", minWidth: false }); },
+    closeActionMenu() {
+      if (actionMenuEl && isPopoverOpen(actionMenuEl)) { try { actionMenuEl.hidePopover(); } catch {} }
+      this.actionMenuKey = ""; this.actionMenuFallback = null; actionMenuTrigger = null;
+    },
+    prepareActionMenuToggle(account) {
+      const key = this.accountKey(account);
+      if (key && this.isActionMenuOpen(account)) { skipActionMenuToggleKey = key; skipActionMenuToggleAt = Date.now(); }
+      else { skipActionMenuToggleKey = ""; skipActionMenuToggleAt = 0; }
+    },
+    toggleActionMenu(account, trigger) {
+      const key = this.accountKey(account);
+      if (!key || !actionMenuEl || !trigger) return;
+      if (skipActionMenuToggleKey === key && Date.now() - skipActionMenuToggleAt < 500) {
+        skipActionMenuToggleKey = ""; skipActionMenuToggleAt = 0; this.closeActionMenu(); return;
+      }
+      skipActionMenuToggleKey = ""; skipActionMenuToggleAt = 0;
+      if (this.isActionMenuOpen(account) && isPopoverOpen(actionMenuEl)) { this.closeActionMenu(); return; }
+      this.actionMenuKey = key;
+      this.actionMenuFallback = account;
+      actionMenuTrigger = trigger;
+      updatePopoverTrigger(actionMenuEl, trigger);
+      if (!isPopoverOpen(actionMenuEl)) actionMenuEl.showPopover();
+      this.positionActionMenu();
+      this.$nextTick(() => this.positionActionMenu());
+    },
+    async runRowAction(action) {
+      const account = this.actionMenuAccount;
+      this.closeActionMenu();
+      if (!account) return;
+      if (action === "memory-query") return this.queryAccountMemory(account);
+      if (action === "memory-on") return this.toggleAccountMemory(account, true);
+      if (action === "memory-off") return this.toggleAccountMemory(account, false);
+      if (action === "clear-conversations") return this.clearAccountConversations(account);
+    },
+    memoryState(account) { return this.memoryStates[this.accountKey(account)] || null; },
+    setMemoryState(account, data) {
+      const key = this.accountKey(account);
+      if (!key || typeof data?.memory_enabled !== "boolean") return;
+      this.memoryStates[key] = { enabled: data.memory_enabled, optedOut: data.memory_opted_out ?? null, checkedAt: new Date().toISOString() };
+    },
+    memoryBadgeText(account) {
+      const state = this.memoryState(account);
+      return !state || state.enabled == null ? "未查询" : state.enabled ? "已开启" : "已关闭";
+    },
+    memoryBadgeClass(account) {
+      const state = this.memoryState(account);
+      return state?.enabled ? "badge-success" : "badge-neutral";
+    },
+    syncAccountItem(oldToken, nextItem) {
+      if (!nextItem) return;
+      const idx = this.items.findIndex((x) => x.access_token === oldToken || (nextItem.email && x.email === nextItem.email));
+      if (idx >= 0) this.items.splice(idx, 1, nextItem);
+      if (this.detail && (this.detail.access_token === oldToken || (nextItem.email && this.detail.email === nextItem.email))) this.detail = nextItem;
+      if (this.edit.open && this.edit.account && (this.edit.account.access_token === oldToken || (nextItem.email && this.edit.account.email === nextItem.email))) this.edit.account = nextItem;
+      if (oldToken && nextItem.access_token && oldToken !== nextItem.access_token) {
+        this.selected = this.selected.map((t) => t === oldToken ? nextItem.access_token : t);
+      }
+    },
+    async queryAccountMemory(account) {
+      if (!account || this.isRowActionBusy(account)) return;
+      const busyKey = this.accountKey(account);
+      this.setRowActionBusy(busyKey, "memory-query");
+      try {
+        const data = await api("/api/accounts/memory/query", { method: "POST", body: { access_token: account.access_token } });
+        this.syncAccountItem(account.access_token, data.item);
+        this.setMemoryState(data.item || account, data);
+        toast(data.memory_enabled ? "记忆状态：已开启" : "记忆状态：已关闭", "info");
+      } catch (e) {
+        if (isAccountNotFoundError(e)) this.closeModalsForAccount(account);
+        toast(e.message);
+      } finally { try { await this.loadAccounts({ silent: true, keepSelection: true }); } finally { this.clearRowActionBusy(busyKey); } }
+    },
+    async toggleAccountMemory(account, enabled) {
+      if (!account || this.isRowActionBusy(account)) return;
+      const busyKey = this.accountKey(account);
+      this.setRowActionBusy(busyKey, enabled ? "memory-on" : "memory-off");
+      try {
+        const data = await api("/api/accounts/memory/update", { method: "POST", body: { access_token: account.access_token, enabled } });
+        this.syncAccountItem(account.access_token, data.item);
+        this.setMemoryState(data.item || account, data);
+        toast(data.memory_enabled ? "已开启该账号的记忆功能" : "已关闭该账号的记忆功能", "success");
+      } catch (e) {
+        if (isAccountNotFoundError(e)) this.closeModalsForAccount(account);
+        else this.setMemoryState(account, e.detail);
+        toast(e.message);
+      } finally { try { await this.loadAccounts({ silent: true, keepSelection: true }); } finally { this.clearRowActionBusy(busyKey); } }
+    },
+    async clearAccountConversations(account) {
+      if (!account || this.isRowActionBusy(account)) return;
+      if (!await confirmDialog({ title: "清空聊天记录", text: `将清空「${account.email || "当前账号"}」在官网的全部历史聊天记录，清空后无法恢复。`, ok: "确认清空" })) return;
+      const busyKey = this.accountKey(account);
+      this.setRowActionBusy(busyKey, "clear-conversations");
+      try {
+        const data = await api("/api/accounts/conversations/clear", { method: "POST", body: { access_token: account.access_token } });
+        this.syncAccountItem(account.access_token, data.item);
+        toast("已清空该账号的全部聊天记录", "success");
+      } catch (e) {
+        if (isAccountNotFoundError(e)) this.closeModalsForAccount(account);
+        toast(e.message);
+      } finally { try { await this.loadAccounts({ silent: true, keepSelection: true }); } finally { this.clearRowActionBusy(busyKey); } }
+    },
+    get batchProgress() { return this.batch.total ? Math.round(this.batch.done / this.batch.total * 100) : 0; },
+    get batchStatusText() { return this.batch.running ? "执行中" : !this.batch.failed ? "已完成" : this.batch.succeeded ? "部分失败" : "全部失败"; },
+    get batchStatusClass() { return this.batch.running ? "badge-info" : !this.batch.failed ? "badge-success" : this.batch.succeeded ? "badge-warning" : "badge-error"; },
+    get batchProgressClass() { return !this.batch.failed ? "progress-neutral" : this.batch.succeeded ? "progress-warning" : "progress-error"; },
+    batchRowStatusText: (s) => ({ pending: "等待中", running: "处理中", success: "成功", error: "失败" }[s] || "等待中"),
+    batchRowBadgeClass: (s) => ({ pending: "badge-neutral", running: "badge-info", success: "badge-success", error: "badge-error" }[s] || "badge-neutral"),
+    selectedAccounts() {
+      const byToken = new Map(this.items.map((x) => [x.access_token, x]));
+      return this.selected.map((token) => byToken.get(token) || { access_token: token, email: "" });
+    },
+    async runBatchMemory(enabled) {
+      const accounts = this.selectedAccounts();
+      if (accounts.length) await this.executeBatchRows(enabled ? "memory_on" : "memory_off", enabled ? "批量开启记忆" : "批量关闭记忆", accounts);
+    },
+    async runBatchClearConversations(accounts = this.selectedAccounts(), retry = false) {
+      if (!accounts.length || this.batch.running) return;
+      if (!await confirmDialog({ title: "批量清空聊天记录", text: `将清空${retry ? "上次失败的" : "所选"} ${accounts.length} 个账号在官网的全部聊天记录，包括新产生的记录。清空后无法恢复。`, ok: "确认清空" })) return;
+      await this.executeBatchRows("clear_conversations", "批量清空聊天记录", accounts);
+    },
+    async retryBatchFailed() {
+      if (this.batch.running) return;
+      const failed = this.batch.rows.filter((r) => r.status === "error").map((r) => r.account);
+      if (!failed.length) return;
+      if (this.batch.action === "clear_conversations") return this.runBatchClearConversations(failed, true);
+      await this.executeBatchRows(this.batch.action, this.batch.title, failed);
+    },
+    async executeBatchRows(action, title, accounts) {
+      const rows = accounts.map((account, i) => ({ key: `${this.accountKey(account)}-${i}`, account, label: account.email || `账号 ${i + 1}`, status: "pending", message: "" }));
+      this.batch = { open: true, action, title, running: true, total: rows.length, done: 0, succeeded: 0, failed: 0, rows };
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < rows.length) {
+          const row = this.batch.rows[cursor++];
+          const account = row.account;
+          row.status = "running"; row.message = "";
+          try {
+            if (action === "memory_on" || action === "memory_off") {
+              const data = await api("/api/accounts/memory/update", { method: "POST", body: { access_token: account.access_token, enabled: action === "memory_on" } });
+              const nextAcc = data.item || account;
+              row.account = nextAcc;
+              this.syncAccountItem(account.access_token, data.item);
+              this.setMemoryState(nextAcc, data);
+              row.message = data.memory_enabled ? "记忆已开启" : "记忆已关闭";
+            } else {
+              const data = await api("/api/accounts/conversations/clear", { method: "POST", body: { access_token: account.access_token } });
+              row.account = data.item || account;
+              this.syncAccountItem(account.access_token, data.item);
+              row.message = "聊天记录已清空";
+            }
+            row.status = "success"; this.batch.succeeded++;
+          } catch (e) {
+            row.status = "error"; row.message = e.message || "执行失败";
+            if (action === "memory_on" || action === "memory_off") this.setMemoryState(account, e.detail);
+            this.batch.failed++;
+            if (isAccountNotFoundError(e)) this.closeModalsForAccount(account);
+          } finally { this.batch.done++; }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(3, rows.length) }, () => worker()));
+      this.batch.running = false;
+      await this.loadAccounts({ silent: true, keepSelection: true });
     },
     async loadModels(refresh) {
       this.models.open = true; this.models.loading = true;
       try { this.models.items = (await api(`/v1/models${refresh ? "?refresh=true" : ""}`)).data; }
       catch (e) { toast(e.message); } finally { this.models.loading = false; }
     },
-    openEdit(account) { this.edit = { open: true, account, status: account.status, proxy: account.proxy, saving: false, testing: false }; },
+    openEdit(account) {
+      const editableStatus = this.editStatuses.includes(account.status) ? account.status : "正常";
+      const original = { status: editableStatus, proxy: account.proxy, quota: account.quota };
+      this.edit = { open: true, account, original, ...original, saving: false, testing: false };
+    },
+    get editChanges() {
+      const { original, status, proxy, quota } = this.edit;
+      if (!original) return {};
+      const changes = {};
+      if (status !== original.status) changes.status = status;
+      if (proxy !== original.proxy) changes.proxy = proxy;
+      if (!this.dynamic && quota !== original.quota) changes.quota = quota;
+      return changes;
+    },
     async testProxy() {
       this.edit.testing = true;
       try {
@@ -775,12 +1619,18 @@ Alpine.data("accounts", () => {
       } catch (e) { toast(e.message); } finally { this.edit.testing = false; }
     },
     async saveEdit() {
+      const target = this.edit.account, changes = this.editChanges;
+      if (!target || this.edit.saving || !Object.keys(changes).length) return;
+      if ("quota" in changes && (!Number.isSafeInteger(changes.quota) || changes.quota < 0)) return toast("额度须为非负整数");
       this.edit.saving = true;
       try {
-        await api("/api/accounts/update", { method: "POST", body: { access_token: this.edit.account.access_token, status: this.edit.status, proxy: this.edit.proxy } });
+        const data = await api("/api/accounts/update", { method: "POST", body: { access_token: target.access_token, ...changes } });
+        this.syncAccountItem(target.access_token, data.item);
         this.edit.open = false;
-        await this.loadAccounts();
-      } catch (e) { toast(e.message); } finally { this.edit.saving = false; }
+      } catch (e) {
+        if (isAccountNotFoundError(e)) this.closeModalsForAccount(target);
+        toast(e.message);
+      } finally { try { await this.loadAccounts({ silent: true, keepSelection: true }); } finally { this.edit.saving = false; } }
     },
 
     get importTitle() { return { menu: "导入账号", oauth: "登录已有账号", token: "导入 Access Token", session: "导入 Session JSON", codex: "导入 Codex 认证 JSON", files: "导入账号 JSON 文件" }[this.imp.method]; },
@@ -793,8 +1643,8 @@ Alpine.data("accounts", () => {
         const d = await api(path, { method: "POST", body });
         this.imp.open = false;
         toast(`新增 ${d.added} 个，跳过 ${d.skipped} 个${d.errors.length ? `，失败 ${d.errors.length} 个：${d.errors[0].error}` : ""}`, d.errors.length ? "error" : "info");
-        await this.loadAccounts();
-      } catch (e) { toast(e.message); } finally { this.imp.submitting = false; }
+      } catch (e) { toast(e.message); }
+      finally { try { await this.loadAccounts({ silent: true }); } finally { this.imp.submitting = false; } }
     },
     importTyped() {
       try {
@@ -834,16 +1684,19 @@ Alpine.data("accounts", () => {
     get sources() { return this[SOURCES[this.tab]?.key]; },
     async loadSources(t) {
       const { key, path } = SOURCES[t];
+      const hadRunning = Array.isArray(this[key]) && this[key].some((x) => ["pending", "running"].includes(x.import_job?.status));
       try {
         const res = (await api(path))[key];
         if (gone) return;
         this[key] = res;
+        const stillRunning = res.some((x) => ["pending", "running"].includes(x.import_job?.status));
         this.watchJobs(t);
-      } catch (e) { if (!gone) toast(e.message); }
+        if (hadRunning && !stillRunning && this.tab === "accounts") await this.loadAccounts({ silent: true, keepSelection: true });
+      } catch (e) { if (!gone && this.tab === t) toast(e.message); }
     },
     watchJobs(t) {
       clearTimeout(timers[t]);
-      if (!gone && this.tab === t && this[SOURCES[t].key]?.some((x) => ["pending", "running"].includes(x.import_job?.status))) timers[t] = setTimeout(() => this.loadSources(t), 1500);
+      if (!gone && Array.isArray(this[SOURCES[t].key]) && this[SOURCES[t].key].some((x) => ["pending", "running"].includes(x.import_job?.status))) timers[t] = setTimeout(() => this.loadSources(t), 1500);
     },
     progress: (j) => j.total ? Math.round(j.completed / j.total * 100) : 0,
     openSourceForm(it) {
@@ -927,45 +1780,82 @@ Alpine.data("accounts", () => {
 });
 
 /* ---------- 页面：keys & gallery ---------- */
+const DEFAULT_KEY_PLANS = ["free", "plus", "team", "pro", "self_serve_business_prolite"];
+const PLAN_LABELS = { free: "Free", plus: "Plus", team: "Team", pro: "Pro", go: "Go", edu: "Edu", enterprise: "Enterprise", self_serve_business_prolite: "Business Pro Lite" };
+function formatPlanLabel(value) {
+  const key = String(value ?? "").trim().toLowerCase();
+  if (!key) return "—";
+  if (Object.hasOwn(PLAN_LABELS, key)) return PLAN_LABELS[key];
+  return key.split(/[_-]+/).filter(Boolean).map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(" ");
+}
+function formatPlanMeta(value) {
+  const key = String(value ?? "").trim().toLowerCase();
+  return key.includes("_") || key.includes("-") ? key : "";
+}
+function uniquePlans(list) {
+  const result = [], seen = new Set();
+  for (const raw of list) {
+    const v = String(raw ?? "").trim().toLowerCase();
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    result.push(v);
+  }
+  return result;
+}
+
 Alpine.data("keys", () => ({
-  items: [], loading: true, query: "", page: 1, size: 20,
+  items: [], plans: [...DEFAULT_KEY_PLANS], loading: true, query: "", page: 1, size: 20,
   form: { open: false, id: "", name: "", key: "", plan: ["free"], route: ["web"], error: "", saving: false },
   init() { this.load(); },
-  async load() {
-    try { this.items = (await api("/api/auth/users")).items; } catch (e) { toast(e.message); } finally { this.loading = false; }
+  applyResponse(data) {
+    this.items = Array.isArray(data?.items) ? data.items : [];
+    if (Array.isArray(data?.plans) && data.plans.length) this.plans = uniquePlans([...DEFAULT_KEY_PLANS, ...data.plans]);
   },
+  async load() {
+    try { this.applyResponse(await api("/api/auth/users")); } catch (e) { toast(e.message); } finally { this.loading = false; }
+  },
+  get planOptions() { return uniquePlans([...DEFAULT_KEY_PLANS, ...(this.plans ?? []), ...(Array.isArray(this.form.plan) ? this.form.plan : [])]); },
+  planLabel: (v) => formatPlanLabel(v),
+  planMeta: (v) => formatPlanMeta(v),
   get filtered() { return this.items.filter((x) => x.name.includes(this.query) || x.key.includes(this.query)); },
   get safePage() { return clampPage(this.page, this.size, this.filtered.length); },
   get paged() { return slicePage(this.filtered, this.page, this.size); },
-  openForm(it) { this.form = { open: true, id: it?.id ?? "", name: it?.name ?? "", key: it?.key ?? "", plan: [...(it?.plan ?? ["free"])], route: [...(it?.route ?? ["web"])], error: "", saving: false }; },
+  openForm(it) {
+    const plan = Array.isArray(it?.plan) && it.plan.length ? [...it.plan] : ["free"];
+    const route = Array.isArray(it?.route) && it.route.length ? [...it.route] : ["web"];
+    this.form = { open: true, id: it?.id ?? "", name: it?.name ?? "", key: it?.key ?? "", plan, route, error: "", saving: false };
+  },
   async save() {
     this.form.saving = true;
     try {
       const { id, name, key, plan, route } = this.form;
-      this.items = (await api(id ? `/api/auth/users/${id}` : "/api/auth/users", { method: "POST", body: { name, key, plan, route } })).items;
+      this.applyResponse(await api(id ? `/api/auth/users/${id}` : "/api/auth/users", { method: "POST", body: { name, key, plan, route } }));
       this.form.open = false;
     } catch (e) { this.form.error = e.message; } finally { this.form.saving = false; }
   },
   async toggle(it, enabled) {
-    try { this.items = (await api(`/api/auth/users/${it.id}`, { method: "POST", body: { enabled } })).items; }
+    try { this.applyResponse(await api(`/api/auth/users/${it.id}`, { method: "POST", body: { enabled } })); }
     catch (e) { toast(e.message); await this.load(); }
   },
   async remove(it) {
     if (!await confirmDialog({ title: "删除密钥", text: `删除「${it.name || it.key}」后，使用它的调用会立即失效。`, ok: "删除" })) return;
-    try { this.items = (await api(`/api/auth/users/${it.id}`, { method: "DELETE" })).items; } catch (e) { toast(e.message); }
+    try { this.applyResponse(await api(`/api/auth/users/${it.id}`, { method: "DELETE" })); } catch (e) { toast(e.message); }
   },
 }));
 
 Alpine.data("gallery", () => ({
-  items: [], storage: null, loading: true, busy: null, range: [], view: "table", page: 1, size: 20, selected: [],
-  byDate: { open: false, date: "" }, cleanup: { open: false, target: 500 },
+  items: [], storage: null, loading: true, busy: null, query: "", range: [], view: "table", page: 1, size: 20, selected: [],
+  byDate: { open: false, date: "" }, cleanup: { open: false, target: 500 }, loadId: 0, loadedFilterKey: null,
   init() { this.load(); },
-  get filters() { const [start_date, end_date] = this.range; return { start_date, end_date }; },
-  get filtered() { return Boolean(this.range.length); },
+  get filters() { const [start_date, end_date] = this.range; return { query: this.query.trim(), start_date, end_date }; },
+  get filtered() { return Boolean(this.query.trim() || this.range.length); },
   get safePage() { return clampPage(this.page, this.size, this.items.length); },
   get paged() { return slicePage(this.items, this.page, this.size); },
   get pageSelected() { return this.paged.length > 0 && this.paged.every((x) => this.selected.includes(x.rel)); },
   get allSelected() { return this.items.length > 0 && this.items.every((x) => this.selected.includes(x.rel)); },
+  imageMeta(item) { return [fmtBytes(item.size), item.width && item.height ? `${item.width} × ${item.height}` : ""].filter(Boolean).join(" · "); },
+  get filterKey() { return new URLSearchParams(Object.entries(this.filters).filter(([, v]) => v)).toString(); },
+  get canDeleteResults() { return !this.busy && !this.loading && this.items.length > 0 && this.loadedFilterKey === this.filterKey; },
   get storageMetrics() {
     const s = this.storage;
     if (!s) return [];
@@ -976,24 +1866,35 @@ Alpine.data("gallery", () => ({
       { label: "图片占用", icon: "layers", value: fmtBytes(s.image_size_bytes) },
     ];
   },
-  async load() {
-    this.loading = true;
+  async load(resetPage = false) {
+    const id = ++this.loadId, key = this.filterKey;
+    this.loading = true; this.loadedFilterKey = null;
     try {
-      const [list, storage] = await Promise.all([api(`/api/images?${new URLSearchParams(Object.entries(this.filters).filter(([, v]) => v))}`), api("/api/images/storage")]);
+      const [list, storage] = await Promise.all([api(`/api/images?${key}`), api("/api/images/storage")]);
+      if (id !== this.loadId) return;
       this.items = list.items;
       this.storage = storage;
       this.selected = this.selected.filter((r) => list.items.some((x) => x.rel === r));
-      this.page = clampPage(this.page, this.size, list.items.length);
-    } catch (e) { toast(e.message); } finally { this.loading = false; }
+      this.page = resetPage ? 1 : clampPage(this.page, this.size, list.items.length);
+      this.loadedFilterKey = key;
+    } catch (e) { if (id === this.loadId) toast(e.message); }
+    finally { if (id === this.loadId) this.loading = false; }
   },
   async run(name, fn) { this.busy = name; try { await fn(); } catch (e) { toast(e.message); } finally { this.busy = null; } },
   toggle(rels, on) { this.selected = on ? [...new Set([...this.selected, ...rels])] : this.selected.filter((r) => !rels.includes(r)); },
-  preview(it) { lightbox(this.items.map((r) => ({ src: r.url, meta: `${fmtBytes(r.size)} · ${r.width} × ${r.height}` })), this.items.indexOf(it)); },
+  preview(it) { lightbox(this.items.map((r) => ({ src: r.url, meta: this.imageMeta(r), prompt: r.prompt || "" })), this.items.indexOf(it)); },
   download(it) { this.run(`download:${it.rel}`, async () => saveBlob(await api.blob(`/api/images/download/${it.rel}`), it.name)); },
-  downloadSelected() { this.run("download", async () => saveBlob(await api.blob("/api/images/download", { method: "POST", body: { paths: [...this.selected] } }), "images.zip")); },
+  downloadSelected() {
+    const paths = [...this.selected];
+    if (!paths.length) return;
+    this.run("download", async () => saveBlob(await api.blob("/api/images/download", { method: "POST", body: { paths } }), "images.zip"));
+  },
   async remove(body, title, text) {
+    if (!this.canDeleteResults || !body.paths?.length) return;
+    const id = this.loadId, payload = { paths: [...body.paths] };
     if (!await confirmDialog({ title, text, ok: "删除" })) return;
-    await this.run("delete", async () => { await api("/api/images/delete", { method: "POST", body }); await this.load(); });
+    if (!this.canDeleteResults || id !== this.loadId) return;
+    await this.run("delete", async () => { await api("/api/images/delete", { method: "POST", body: payload }); await this.load(); });
   },
   removeByDate() { return this.run("delete", async () => { await api("/api/images/delete", { method: "POST", body: { end_date: this.byDate.date, all_matching: true } }); this.byDate.open = false; await this.load(); }); },
   compress() { this.run("compress", async () => { const r = await api("/api/images/storage/compress", { method: "POST" }); toast(`已压缩 ${r.compressed} 张图片，节省 ${fmtBytes(r.saved_bytes)}`, "info"); await this.load(); }); },
@@ -1089,16 +1990,24 @@ Alpine.data("logs", () => {
 const SETTING_TABS = [
   { key: "global", label: "全局设置", fields: ["image_model_name", "default_upstream_model_name", "default_thinking_effort", "image_codex_model", "image_codex_image_model", "global_system_prompt"] },
   { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts"] },
-  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "remove_conversation_after_result", "sensitive_words_enabled", "sensitive_word_match_mode", "sensitive_words"] },
+  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "image_scheduling_mode", "image_account_daily_limit", "remove_conversation_after_result", "sensitive_words_enabled", "sensitive_word_match_mode", "sensitive_words"] },
   { key: "review", label: "AI 审核", fields: ["ai_review"] },
   { key: "telegram", label: "Telegram 推送", fields: ["telegram"] },
-  { key: "storage", label: "图片存储", fields: ["image_storage"] },
+  { key: "storage", label: "图片存储", fields: ["image_storage", "image_cleanup_webdav"] },
   { key: "proxy", label: "网络代理", fields: ["proxy"] },
   { key: "clearance", label: "FlareSolverr", fields: ["proxy_runtime"] },
 ];
 
 function normalizeSettingsConfig(raw) {
   const n = clone(raw ?? {});
+  n.base_url ??= "";
+  n.proxy ??= "";
+  n.global_system_prompt ??= "";
+  n.default_upstream_model_name ??= "auto";
+  n.default_thinking_effort ??= "auto";
+  n.image_scheduling_mode = n.image_scheduling_mode === "dynamic" ? "dynamic" : "static";
+  n.image_account_daily_limit ??= 0;
+  n.image_cleanup_webdav = Boolean(n.image_cleanup_webdav);
   n.sensitive_words = Array.isArray(n.sensitive_words) ? n.sensitive_words : [];
   n.sensitive_words_enabled = Boolean(n.sensitive_words_enabled);
   n.sensitive_word_match_mode = n.sensitive_word_match_mode === "exact" ? "exact" : "fuzzy";
@@ -1146,6 +2055,14 @@ Alpine.data("settings", () => ({
     const tabs = onlyTab ? SETTING_TABS.filter((x) => x.key === onlyTab && this.isDirty(x.key)) : SETTING_TABS.filter((x) => this.isDirty(x.key));
     const fields = tabs.flatMap((x) => x.fields);
     if (!fields.length) return;
+    if (fields.includes("image_account_daily_limit")) {
+      const validDailyLimit = Number.isInteger(this.config.image_account_daily_limit) && this.config.image_account_daily_limit >= 0;
+      if (this.config.image_scheduling_mode === "dynamic") {
+        if (!validDailyLimit) throw new Error("单账号每日生图软上限应为非负整数");
+      } else if (!validDailyLimit) {
+        this.config.image_account_daily_limit = this.saved?.image_account_daily_limit ?? 0;
+      }
+    }
     const norm = normalizeSettingsConfig((await api("/api/settings", { method: "POST", body: Object.fromEntries(fields.map((k) => [k, this.config[k]])) })).config);
     fields.forEach((k) => { this.config[k] = norm[k]; this.saved[k] = clone(norm[k]); });
     if (fields.includes("sensitive_words")) this.sensitiveWordsText = this.config.sensitive_words.join("\n");
@@ -1170,7 +2087,9 @@ Alpine.data("settings", () => ({
       ],
       image: [
         { id: "base", kind: "input", label: "图片访问地址", desc: "生成图片结果链接使用的地址前缀。", placeholder: "https://example.com", get: () => c.base_url, set: (v) => (c.base_url = v) },
-        { id: "ret", kind: "number", unit: "天", label: "图片保留时间", desc: "超过该天数的生成图片会被自动清理。", get: () => c.image_retention_days, set: (v) => (c.image_retention_days = toInt(v)) },
+        { id: "sched", kind: "segment", label: "账号调度", desc: c.image_scheduling_mode === "dynamic" ? "上传与生图分别冷却。保存后，历史限流账号将逐个恢复试用。" : "按账号剩余额度分配，额度用完后暂停分配。", options: [["static", "静态额度"], ["dynamic", "动态冷却"]], get: () => c.image_scheduling_mode, set: (v) => { c.image_scheduling_mode = v; if (v !== "dynamic" && (!Number.isInteger(c.image_account_daily_limit) || c.image_account_daily_limit < 0)) c.image_account_daily_limit = this.saved?.image_account_daily_limit ?? 0; } },
+        ...(c.image_scheduling_mode === "dynamic" ? [{ id: "dlim", kind: "number", unit: "张", min: 0, step: 1, label: "单账号每日生图软上限", desc: "按北京时间自然日统计成功生成的图片，0 表示不限制。", get: () => c.image_account_daily_limit, set: (v) => (c.image_account_daily_limit = v === "" ? "" : Number(v)) }] : []),
+        { id: "ret", kind: "number", unit: "天", label: "图片保留时间", desc: "超过该天数后清理本机图片和上传的参考图。WebDAV 清理需单独开启。", get: () => c.image_retention_days, set: (v) => (c.image_retention_days = toInt(v)) },
         { id: "poll", kind: "number", unit: "秒", label: "图片轮询超时", desc: "等待单次图片生成结果的最长时间。", get: () => c.image_poll_timeout_secs, set: (v) => (c.image_poll_timeout_secs = toInt(v)) },
         { id: "conc", kind: "number", unit: "个", label: "单账号图片并发", desc: "同一账号同时进行的图片任务数量上限。", get: () => c.image_account_concurrency, set: (v) => (c.image_account_concurrency = toInt(v)) },
         { id: "retry", kind: "number", unit: "次", label: "失败换号重试", desc: "生图失败（内容违规除外）时更换账号重试的次数，0 为不重试。", get: () => c.image_account_retries, set: (v) => (c.image_account_retries = toInt(v)) },
@@ -1195,7 +2114,8 @@ Alpine.data("settings", () => ({
         { id: "tg_cid", kind: "input", mono: true, label: "Chat ID", desc: "接收图片的会话或频道 ID；留空时自动从最近发送给 Bot 的消息中解析。", placeholder: "-1001234567890", get: () => tg.chat_id, set: (v) => (tg.chat_id = v) },
       ],
       storage: [
-        { id: "st_mode", kind: "segment", label: "保存位置", desc: "生成的图片保存在本机、WebDAV 或同时保存。", options: [["local", "仅本机"], ["webdav", "仅 WebDAV"], ["both", "本机和 WebDAV"]], get: () => st.mode, set: (v) => { st.mode = v; st.enabled = v !== "local"; } },
+        { id: "st_mode", kind: "segment", label: "保存位置", desc: "生成的图片保存在本机、WebDAV 或同时保存。", options: [["local", "仅本机"], ["webdav", "仅 WebDAV"], ["both", "本机和 WebDAV"]], get: () => st.mode, set: (v) => { st.mode = v; st.enabled = v !== "local"; if (v === "local") c.image_cleanup_webdav = false; } },
+        { id: "st_clean", kind: "segment", label: "清理过期 WebDAV 图片", desc: "按图片保留时间删除远端图片，包括已过期的历史图片。删除后无法恢复。", options: ON_OFF, optionDisabled: (v) => Boolean(v && st.mode === "local"), get: () => c.image_cleanup_webdav, set: (v) => (c.image_cleanup_webdav = v) },
         { id: "st_url", kind: "input", label: "WebDAV 地址", desc: "WebDAV 服务的访问地址。", placeholder: "https://example.com/dav", disabled: st.mode === "local", get: () => st.webdav_url, set: (v) => (st.webdav_url = v) },
         { id: "st_usr", kind: "input", label: "用户名", desc: "登录 WebDAV 使用的用户名。", disabled: st.mode === "local", get: () => st.webdav_username, set: (v) => (st.webdav_username = v) },
         { id: "st_pwd", kind: "input", secret: true, label: "密码", desc: st.clear_webdav_password ? "保存后将清除已存密码。" : st.has_webdav_password ? "已保存过密码，留空保存不会清除。" : "登录 WebDAV 使用的密码。", disabled: st.mode === "local", canClear: st.mode !== "local" && st.has_webdav_password && !st.clear_webdav_password && !st.webdav_password, clear: () => (st.clear_webdav_password = true), get: () => st.webdav_password, set: (v) => { st.webdav_password = v; if (v) st.clear_webdav_password = false; } },
@@ -1312,7 +2232,7 @@ function parseChangelog(content) {
 }
 
 Alpine.store("app", {
-  session: session.get(), dark: localStorage.getItem(THEME_KEY) === "dark", path: "", bare: true, navOpen: false,
+  session: session.get(), path: "", bare: true, navOpen: false,
   version: "", latest: "", releases: [], releasesOpen: false, checking: false,
   get admin() { return this.session?.role === ADMIN; },
   get nav() { return !this.bare && this.admin; },
@@ -1331,13 +2251,61 @@ Alpine.store("app", {
       this.releases = parseChangelog(log);
     } catch (e) { toast(e.message); } finally { this.checking = false; }
   },
-  toggleTheme() { this.dark = !this.dark; localStorage.setItem(THEME_KEY, this.dark ? "dark" : "light"); applyTheme(this.dark); },
   logout() { session.clear(); this.session = null; navigate("/login"); },
+});
+
+const initialThemeMode = readThemeMode();
+Alpine.store("theme", {
+  mode: initialThemeMode,
+  resolved: applyTheme(initialThemeMode),
+  options: THEME_OPTIONS,
+  set(mode) {
+    if (!THEME_MODES.includes(mode)) return;
+    this.mode = mode;
+    try { localStorage.setItem(THEME_KEY, mode); } catch {}
+    this.resolved = applyTheme(mode);
+  },
+  sync() { this.resolved = applyTheme(this.mode); },
+});
+
+colorSchemeQuery.addEventListener("change", () => {
+  const store = Alpine.store("theme");
+  if (store.mode === "system") store.sync();
+});
+
+addEventListener("storage", (event) => {
+  if (event.key !== THEME_KEY) return;
+  const store = Alpine.store("theme");
+  store.mode = readThemeMode();
+  store.sync();
 });
 
 Alpine.store("toast", { items: [] });
 Alpine.store("confirm", { open: false, title: "", text: "", ok: "", danger: true, resolve: null, done(r) { this.open = false; this.resolve?.(r); } });
-Alpine.store("lightbox", { open: false, images: [], index: 0, zoom: false });
+Alpine.store("lightbox", {
+  open: false, images: [], index: 0, zoom: false, copied: false, _copyTimer: 0,
+  get current() { return this.images[this.index] || null; },
+  step(delta) {
+    const next = this.index + delta;
+    if (next < 0 || next >= this.images.length) return;
+    this.index = next; this.zoom = false; this.copied = false;
+    clearTimeout(this._copyTimer);
+  },
+  close() {
+    this.open = false; this.zoom = false; this.copied = false;
+    clearTimeout(this._copyTimer);
+  },
+  async copyPrompt() {
+    const prompt = this.current?.prompt;
+    if (!prompt) return;
+    try {
+      await writeClipboard(prompt);
+      this.copied = true;
+      clearTimeout(this._copyTimer);
+      this._copyTimer = setTimeout(() => { this.copied = false; }, 1500);
+    } catch (e) { toast(e.message); }
+  },
+});
 
 Alpine.magic("time", () => fmtTime);
 Alpine.magic("short", () => fmtShort);
@@ -1352,7 +2320,7 @@ function navigate(target, replace = false) {
   const app = Alpine.store("app");
   app.releasesOpen = false;
   app.navOpen = false;
-  Alpine.store("lightbox").open = false;
+  Alpine.store("lightbox").close();
   const cfm = Alpine.store("confirm");
   if (cfm.open) cfm.done(false);
   app.session = session.get();

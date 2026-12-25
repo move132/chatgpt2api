@@ -17,7 +17,7 @@ import (
 const defaultImageModelName, SensitiveWordMatchFuzzy, SensitiveWordMatchExact = "gpt-image-2.6", "fuzzy", "exact"
 
 var (
-	imageAliases = map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
+	imageAliases = map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_scheduling_mode": "scheduling_mode", "image_account_daily_limit": "account_daily_limit", "image_cleanup_webdav": "cleanup_webdav", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
 	accAliases   = map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "remove_conversation_after_result": "remove_conversation_after_result"}
 )
 
@@ -73,6 +73,9 @@ type (
 		PollInitialWaitSeconds float64 `yaml:"poll_initial_wait_secs"`
 		AccountConcurrency     int     `yaml:"account_concurrency"`
 		AccountRetries         int     `yaml:"account_retries"`
+		SchedulingMode         string  `yaml:"scheduling_mode"`
+		AccountDailyLimit      int     `yaml:"account_daily_limit"`
+		CleanupWebDAV          bool    `yaml:"cleanup_webdav"`
 		CodexModel             string  `yaml:"codex_model"`
 		CodexImageModel        string  `yaml:"codex_image_model"`
 		MinFreeMB              int     `yaml:"min_free_mb"`
@@ -125,7 +128,12 @@ type (
 func RunF(fns F)                                              { Each(fns, func(fn func()) { fn() }) }
 func Steps(fns ...func())                                     { RunF(fns) }
 func AltF(ok bool, t, f F)                                    { Alt(ok, func() { RunF(t) }, func() { RunF(f) }) }
-func ErrStr(e error) string                                   { return Lazy(e != nil, e.Error, "") }
+func ErrStr(e error) string {
+	if e != nil {
+		return e.Error()
+	}
+	return ""
+}
 func Set[T any](ok bool, dst *T, v T)                         { Do(ok, func() { *dst = v }) }
 func SetIf[K comparable, V any](m map[K]V, k K, v V, ok bool) { Do(ok, func() { m[k] = v }) }
 func Iff[T any](ok bool, a, b T) T {
@@ -206,13 +214,25 @@ func Load(path string) (cfg *Config, err error) {
 }
 func decodeSettings(data []byte, applyEnv bool) (*Config, error) {
 	var err, hasMax, r, _v2, _v3 = error(nil), false, (*AIReviewSettings)(nil), (*string)(nil), (*string)(nil)
-	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", raw: M{}, AIReview: AIReviewSettings{Scope: "image", FailOpen: true}, Account: AccountSettings{RefreshIntervalMinute: 5}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: defaultImageModelName, MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
+	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", raw: M{}, AIReview: AIReviewSettings{Scope: "image", FailOpen: true}, Account: AccountSettings{RefreshIntervalMinute: 5}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, SchedulingMode: "static", CodexModel: "gpt-6-luna", CodexImageModel: defaultImageModelName, MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
 	err = errors.Join(yaml.Unmarshal(data, cfg), yaml.Unmarshal(data, &cfg.raw))
 	return Lazy2(err != nil, func() (*Config, error) { return nil, err }, func() (*Config, error) {
 		Steps(func() { Set(cfg.raw == nil, &cfg.raw, M{}) }, func() { cfg.BaseURL = firstSetting(cfg.raw["base_url"], cfg.BaseURL) }, func() { _, hasMax = cfg.raw["max_upload_mb"] })
 		Do(cfg.MaxUploadMB <= 0, func() { cfg.MaxUploadMB = 50; SetIf(cfg.raw, "max_upload_mb", any(50), hasMax) })
 		cfg.Account.RefreshIntervalMinute = Iff(cfg.Account.RefreshIntervalMinute <= 0, 5, cfg.Account.RefreshIntervalMinute)
 		cfg.Image.RetentionDays, cfg.ImageModelName = max(0, cfg.Image.RetentionDays), cmp.Or(cfg.ImageModelName, defaultImageModelName)
+		switch strings.ToLower(strings.TrimSpace(cfg.Image.SchedulingMode)) {
+		case "", "static":
+			cfg.Image.SchedulingMode = "static"
+		case "dynamic":
+			cfg.Image.SchedulingMode = "dynamic"
+		default:
+			return nil, errors.New("图片调度模式只支持 static 或 dynamic")
+		}
+		image, _ := cfg.raw["image"].(M)
+		if value, ok := image["account_daily_limit"].(float64); cfg.Image.AccountDailyLimit < 0 || (ok && value != float64(cfg.Image.AccountDailyLimit)) {
+			return nil, errors.New("单账号每日生图软上限应为非负整数")
+		}
 		cfg.Telegram = TelegramSettings{BotToken: firstSetting(cfg.Telegram.BotToken, cfg.raw["bot_token"], cfg.raw["telegram_bot_token"]), ChatID: firstSetting(cfg.Telegram.ChatID, cfg.raw["chat_id"], cfg.raw["telegram_chat_id"])}
 		Steps(func() { _v2 = &cfg.Telegram.BotToken }, func() { Set(applyEnv, _v2, cmp.Or(os.Getenv("TELEGRAM_BOT_TOKEN"), cfg.Telegram.BotToken)) }, func() { _v3 = &cfg.Telegram.ChatID }, func() { Set(applyEnv, _v3, cmp.Or(os.Getenv("TELEGRAM_CHAT_ID"), cfg.Telegram.ChatID)) }, func() { cfg.prepareSensitiveWords(); r = &cfg.AIReview; r.BaseURL = strings.TrimSpace(r.BaseURL) }, func() { r.Model = strings.TrimSpace(r.Model); r.APIKey = strings.TrimSpace(r.APIKey) }, func() { r.Prompt = strings.TrimSpace(r.Prompt) }, func() { r.Scope = Iff(strings.EqualFold(r.Scope, "all"), "all", "image") })
 		return cfg, nil
@@ -326,7 +346,7 @@ func (c *Config) publicLocked() M {
 			out[k] = copySetting(v)
 		}
 	}
-	maps.Copy(out, M{"image_model_name": c.ImageModelName, "image_retention_days": c.Image.RetentionDays, "image_min_free_mb": c.Image.MinFreeMB, "image_poll_timeout_secs": c.Image.PollTimeoutSeconds, "image_poll_interval_secs": c.Image.PollIntervalSeconds, "image_poll_initial_wait_secs": c.Image.PollInitialWaitSeconds, "image_account_concurrency": c.Image.AccountConcurrency, "image_account_retries": c.Image.AccountRetries, "image_codex_model": c.Image.CodexModel, "image_codex_image_model": c.Image.CodexImageModel, "refresh_account_interval_minute": c.Account.RefreshIntervalMinute, "auto_remove_invalid_accounts": c.Account.AutoRemoveInvalid, "remove_conversation_after_result": c.Account.RemoveConversation, "image_storage": M{"enabled": st.Enabled, "mode": st.Mode, "webdav_url": st.WebDAVURL, "webdav_username": st.WebDAVUsername, "has_webdav_password": st.WebDAVPassword != "", "webdav_root_path": st.WebDAVRootPath, "public_base_url": st.PublicBaseURL}, "sensitive_words_enabled": c.SensitiveWordsEnabled, "sensitive_words": append([]string{}, c.SensitiveWords...), "sensitive_word_match_mode": NormalizeSensitiveWordMatchMode(c.SensitiveWordMatchMode), "telegram": M{"chat_id": c.Telegram.ChatID, "has_bot_token": c.Telegram.BotToken != ""}, "ai_review": M{"enabled": c.AIReview.Enabled, "base_url": c.AIReview.BaseURL, "has_api_key": c.AIReview.APIKey != "", "model": c.AIReview.Model, "prompt": c.AIReview.Prompt, "scope": c.AIReview.Scope, "review_images": c.AIReview.ReviewImages, "fail_open": c.AIReview.FailOpen}})
+	maps.Copy(out, M{"image_model_name": c.ImageModelName, "image_retention_days": c.Image.RetentionDays, "image_min_free_mb": c.Image.MinFreeMB, "image_poll_timeout_secs": c.Image.PollTimeoutSeconds, "image_poll_interval_secs": c.Image.PollIntervalSeconds, "image_poll_initial_wait_secs": c.Image.PollInitialWaitSeconds, "image_account_concurrency": c.Image.AccountConcurrency, "image_account_retries": c.Image.AccountRetries, "image_scheduling_mode": c.Image.SchedulingMode, "image_account_daily_limit": c.Image.AccountDailyLimit, "image_cleanup_webdav": c.Image.CleanupWebDAV, "image_codex_model": c.Image.CodexModel, "image_codex_image_model": c.Image.CodexImageModel, "refresh_account_interval_minute": c.Account.RefreshIntervalMinute, "auto_remove_invalid_accounts": c.Account.AutoRemoveInvalid, "remove_conversation_after_result": c.Account.RemoveConversation, "image_storage": M{"enabled": st.Enabled, "mode": st.Mode, "webdav_url": st.WebDAVURL, "webdav_username": st.WebDAVUsername, "has_webdav_password": st.WebDAVPassword != "", "webdav_root_path": st.WebDAVRootPath, "public_base_url": st.PublicBaseURL}, "sensitive_words_enabled": c.SensitiveWordsEnabled, "sensitive_words": append([]string{}, c.SensitiveWords...), "sensitive_word_match_mode": NormalizeSensitiveWordMatchMode(c.SensitiveWordMatchMode), "telegram": M{"chat_id": c.Telegram.ChatID, "has_bot_token": c.Telegram.BotToken != ""}, "ai_review": M{"enabled": c.AIReview.Enabled, "base_url": c.AIReview.BaseURL, "has_api_key": c.AIReview.APIKey != "", "model": c.AIReview.Model, "prompt": c.AIReview.Prompt, "scope": c.AIReview.Scope, "review_images": c.AIReview.ReviewImages, "fail_open": c.AIReview.FailOpen}})
 	Steps(func() { rt, _ = out["proxy_runtime"].(M); cl, _ = rt["clearance"].(M) }, func() { _v1 = func() { cl["has_cf_cookies"] = formatScalar(cl["cf_cookies"]) != "" } }, func() { _v2 = func() { cl["has_cf_clearance"] = formatScalar(cl["cf_clearance"]) != "" } }, func() { Do(cl != nil, _v1, _v2, func() { delete(cl, "cf_cookies"); delete(cl, "cf_clearance") }) })
 	return out
 }
