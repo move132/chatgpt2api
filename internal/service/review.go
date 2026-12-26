@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,29 +13,34 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/disintegration/imaging"
 )
 
 const (
-	DefaultAIReviewPrompt  = "判断用户请求是否允许。只回答 ALLOW 或 REJECT。"
-	maxReviewTextRunes     = 100000
-	reviewTruncationMarker = "\n…[truncated]…\n"
-	maxReviewImages        = 4
-	maxReviewImageEdge     = 1024
-	maxRawReviewImageBytes = 4 << 20
-	aiReviewTimeout        = 60 * time.Second
+	DefaultAIReviewPrompt         = "判断用户请求是否允许。只回答 ALLOW 或 REJECT。"
+	maxReviewTextRunes            = 100000
+	reviewTruncationMarker        = "\n…[truncated]…\n"
+	maxReviewImages               = 4
+	maxReviewImageEdge            = 1024
+	maxRawReviewImageBytes        = 4 << 20
+	aiReviewTimeout               = 60 * time.Second
+	aiReviewDefaultMaxTokens      = 32
+	aiReviewReasoningLowMaxTokens = 256
+	aiReviewFallbackMaxTokens     = 512
 )
 
 var (
 	base64DataURIPattern = regexp.MustCompile(`data:[\w/.+;-]+;base64,[A-Za-z0-9+/=]+`)
-	thinkBlockPattern    = regexp.MustCompile(`(?is)<think>.*?</think>`)
+	thinkBlockPattern    = regexp.MustCompile(`(?is)<think>(?:.*?</think>|.*$)`)
 
-	allowDecisionPrefixes  = []string{"allow", "pass", "true", "yes", "通过", "允许", "安全"}
-	rejectDecisionPrefixes = []string{"reject", "deny", "block", "false", "no", "拒绝", "不允许", "违规", "禁止"}
+	allowDecisionWords  = map[string]bool{"allow": true, "allowed": true, "pass": true, "true": true, "yes": true, "通过": true, "允许": true, "安全": true}
+	rejectDecisionWords = map[string]bool{"reject": true, "rejected": true, "deny": true, "denied": true, "block": true, "blocked": true, "false": true, "no": true, "拒绝": true, "不允许": true, "违规": true, "禁止": true}
 
 	reviewTestHTTPClient *http.Client
 )
@@ -144,6 +150,23 @@ func extractReviewDecision(data any) (string, bool) {
 	}
 }
 
+func extractReviewFinishReason(data any) string {
+	root, ok := data.(map[string]any)
+	if !ok {
+		return ""
+	}
+	choices, ok := root["choices"].([]any)
+	if !ok || len(choices) == 0 {
+		return ""
+	}
+	first, ok := choices[0].(map[string]any)
+	if !ok {
+		return ""
+	}
+	reason, _ := first["finish_reason"].(string)
+	return strings.ToLower(strings.TrimSpace(reason))
+}
+
 func classifyReviewDecision(raw string) (kind string, normalized string) {
 	cleaned := thinkBlockPattern.ReplaceAllString(raw, "")
 	cleaned = strings.TrimSpace(cleaned)
@@ -152,15 +175,33 @@ func classifyReviewDecision(raw string) (kind string, normalized string) {
 	if normalized == "" {
 		return "", ""
 	}
-	for _, prefix := range allowDecisionPrefixes {
-		if strings.HasPrefix(normalized, prefix) {
+	tokens := strings.FieldsFunc(normalized, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	})
+	for i := len(tokens) - 1; i >= 0; i-- {
+		switch tokens[i] {
+		case "allow", "通过", "允许":
 			return "allow", normalized
-		}
-	}
-	for _, prefix := range rejectDecisionPrefixes {
-		if strings.HasPrefix(normalized, prefix) {
+		case "reject", "deny", "拒绝", "不允许", "违规", "禁止":
 			return "reject", normalized
 		}
+	}
+	if len(tokens) > 0 {
+		if allowDecisionWords[tokens[0]] {
+			return "allow", normalized
+		}
+		if rejectDecisionWords[tokens[0]] {
+			return "reject", normalized
+		}
+	}
+	hasPrefix := func(prefixes ...string) bool {
+		return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(normalized, p) })
+	}
+	if hasPrefix("不允许", "拒绝", "违规", "禁止") {
+		return "reject", normalized
+	}
+	if hasPrefix("通过", "允许", "安全") {
+		return "allow", normalized
 	}
 	return "", normalized
 }
@@ -492,51 +533,141 @@ func (s *AIService) testAIReviewWithSettings(ctx context.Context, settings confi
 	return map[string]any{"ok": true, "decision": kind, "raw": truncatePreview(decisionRaw, 120), "latency_ms": latency, "error": nil}
 }
 
-func (s *AIService) callAIReviewModel(ctx context.Context, endpoint string, apiKey string, model string, content any) ([]byte, int, string, error) {
-	payload, err := json.Marshal(map[string]any{
-		"model":       model,
-		"messages":    []map[string]any{{"role": "user", "content": content}},
-		"temperature": 0,
-	})
-	if err != nil {
-		return nil, 0, "", err
+func buildAIReviewPayload(endpoint, model string, content any) (map[string]any, string, int) {
+	short := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndex(short, "/"); i >= 0 {
+		short = short[i+1:]
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, aiReviewTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, 0, "", err
+	hasPrefix := func(p string) bool {
+		return short == p || strings.HasPrefix(short, p+"-") || strings.HasPrefix(short, p+".")
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
+	o1 := hasPrefix("o1")
+	openAIReasoning := o1 || hasPrefix("o3") || hasPrefix("o4") || hasPrefix("gpt-5") || hasPrefix("gpt-6")
+	tokKey := "max_tokens"
+	if openAIReasoning || strings.Contains(strings.ToLower(endpoint), "api.groq.com") {
+		tokKey = "max_completion_tokens"
+	}
+	maxTokens, effort := aiReviewDefaultMaxTokens, ""
+	switch {
+	case strings.HasPrefix(short, "qwen3") && !strings.Contains(short, "thinking") && !strings.Contains(short, "instruct"):
+		effort = "none"
+	case (openAIReasoning && !o1) || hasPrefix("gpt-oss"):
+		effort, maxTokens = "low", aiReviewReasoningLowMaxTokens
+	case o1 || strings.HasPrefix(short, "qwq") || strings.Contains(short, "reasoner") || strings.Contains(short, "thinking") || strings.Contains(short, "-r1") || short == "r1":
+		maxTokens = aiReviewFallbackMaxTokens
+	}
+	body := map[string]any{
+		"model":    model,
+		"messages": []map[string]any{{"role": "user", "content": content}},
+		tokKey:     maxTokens,
+	}
+	if !openAIReasoning {
+		body["temperature"] = 0
+	}
+	if effort != "" {
+		body["reasoning_effort"] = effort
+	}
+	return body, tokKey, maxTokens
+}
 
+func (s *AIService) callAIReviewModel(ctx context.Context, endpoint string, apiKey string, model string, content any) ([]byte, int, string, error) {
 	client := &http.Client{Timeout: aiReviewTimeout}
 	if reviewTestHTTPClient != nil {
 		client = reviewTestHTTPClient
 	} else if s != nil && s.proxy != nil {
 		client = s.proxy.Client("", false, true)
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, 0, "", err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, resp.StatusCode, "", err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var failure struct {
-			Error struct{ Message string }
+	return s.callAIReviewModelWithClient(ctx, client, endpoint, apiKey, model, content)
+}
+
+func (s *AIService) callAIReviewModelWithClient(ctx context.Context, client *http.Client, endpoint string, apiKey string, model string, content any) ([]byte, int, string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, aiReviewTimeout)
+	defer cancel()
+	clean := func(v string) string { return strings.ReplaceAll(v, apiKey, "[REDACTED]") }
+	reqBody, tokKey, maxTokens := buildAIReviewPayload(endpoint, model, content)
+	swappedTokKey, retriedLength := false, false
+	lastStatus := 0
+
+	for attempt := 0; attempt < 4; attempt++ {
+		payload, err := json.Marshal(reqBody)
+		if err != nil {
+			return nil, 0, "", err
 		}
-		_ = json.Unmarshal(body, &failure)
-		message := truncatePreview(strings.ReplaceAll(failure.Error.Message, apiKey, "[REDACTED]"), 300)
-		if message == "" {
-			message = http.StatusText(resp.StatusCode)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return nil, 0, "", err
 		}
-		return nil, resp.StatusCode, "", fmt.Errorf("AI 审核 HTTP %d: %s", resp.StatusCode, message)
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, 0, "", errors.New(clean(redactProxyCredentials(err.Error())))
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		lastStatus = resp.StatusCode
+		if readErr != nil {
+			return nil, resp.StatusCode, "", readErr
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			var failure struct {
+				Error struct{ Message string }
+			}
+			_ = json.Unmarshal(body, &failure)
+			if resp.StatusCode == http.StatusBadRequest {
+				lowErr, changed := strings.ToLower(cmp.Or(failure.Error.Message, string(body))), false
+				if _, has := reqBody["reasoning_effort"]; has && strings.Contains(lowErr, "reasoning_effort") {
+					delete(reqBody, "reasoning_effort")
+					if maxTokens < aiReviewFallbackMaxTokens {
+						maxTokens = aiReviewFallbackMaxTokens
+						reqBody[tokKey] = maxTokens
+					}
+					changed = true
+				}
+				if !swappedTokKey {
+					if _, has := reqBody["max_tokens"]; has && strings.Contains(lowErr, "max_tokens") {
+						delete(reqBody, "max_tokens")
+						tokKey = "max_completion_tokens"
+						reqBody[tokKey] = maxTokens
+						swappedTokKey, changed = true, true
+					} else if _, has := reqBody["max_completion_tokens"]; has && strings.Contains(lowErr, "max_completion_tokens") {
+						delete(reqBody, "max_completion_tokens")
+						tokKey = "max_tokens"
+						reqBody[tokKey] = maxTokens
+						swappedTokKey, changed = true, true
+					}
+				}
+				if _, has := reqBody["temperature"]; has && strings.Contains(lowErr, "temperature") {
+					delete(reqBody, "temperature")
+					changed = true
+				}
+				if changed {
+					continue
+				}
+			}
+			message := cmp.Or(truncatePreview(clean(failure.Error.Message), 300), http.StatusText(resp.StatusCode))
+			return nil, resp.StatusCode, "", fmt.Errorf("AI 审核 HTTP %d: %s", resp.StatusCode, message)
+		}
+		if !retriedLength && maxTokens < aiReviewFallbackMaxTokens {
+			var parsed any
+			if json.Unmarshal(body, &parsed) == nil && extractReviewFinishReason(parsed) == "length" {
+				decisionRaw, ok := extractReviewDecision(parsed)
+				kind := ""
+				if ok {
+					kind, _ = classifyReviewDecision(decisionRaw)
+				}
+				if !ok || kind == "" {
+					retriedLength = true
+					maxTokens = aiReviewFallbackMaxTokens
+					reqBody[tokKey] = maxTokens
+					continue
+				}
+			}
+		}
+		return body, resp.StatusCode, truncatePreview(clean(string(body)), 300), nil
 	}
-	return body, resp.StatusCode, truncatePreview(string(body), 300), nil
+	return nil, lastStatus, "", errors.New("AI 审核请求重试次数超限")
 }
 
 func truncatePreview(value string, limit int) string {
