@@ -62,11 +62,11 @@ import (
 	"unicode"
 )
 
-const DefaultAIReviewPrompt, maxReviewTextRunes, reviewTruncationMarker, aiReviewTimeout, telegramMaxPhotoBytes, telegramMaxDimSum, codexClientID, openAIAuthBase, openAIPlatformBase, openAIPlatformClientID, openAIRedirectURI, openAIAudience, openAIAuth0Client, openAIUserAgent, oauthMaxSessions, subListLimit, maxActiveTasks, speechCacheTTL, speechCacheMaxEntries, speechCacheMaxBytes = "判断用户请求是否允许。只回答 ALLOW 或 REJECT。", 100000, "\n…[truncated]…\n", 60 * time.Second, 10 << 20, 10000, "app_EMoamEEZ73f0CkXaXp7hrann", "https://auth.openai.com", "https://platform.openai.com", "app_2SKx67EdpoN0G6j64rFvigXD", "https://platform.openai.com/auth/callback", "https://api.openai.com/v1", "eyJuYW1lIjoiYXV0aDAtc3BhLWpzIiwidmVyc2lvbiI6IjEuMjEuMCJ9", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36", 64, 10000, 50, 10 * time.Minute, 32, 4 << 20
+const DefaultAIReviewPrompt, maxReviewTextRunes, reviewTruncationMarker, aiReviewTimeout, aiReviewDefaultMaxTokens, aiReviewReasoningLowMaxTokens, aiReviewFallbackMaxTokens, telegramMaxPhotoBytes, telegramMaxDimSum, codexClientID, openAIAuthBase, openAIPlatformBase, openAIPlatformClientID, openAIRedirectURI, openAIAudience, openAIAuth0Client, openAIUserAgent, oauthMaxSessions, subListLimit, maxActiveTasks, speechCacheTTL, speechCacheMaxEntries, speechCacheMaxBytes = "判断用户请求是否允许。只回答 ALLOW 或 REJECT。", 100000, "\n…[truncated]…\n", 60 * time.Second, 32, 256, 512, 10 << 20, 10000, "app_EMoamEEZ73f0CkXaXp7hrann", "https://auth.openai.com", "https://platform.openai.com", "app_2SKx67EdpoN0G6j64rFvigXD", "https://platform.openai.com/auth/callback", "https://api.openai.com/v1", "eyJuYW1lIjoiYXV0aDAtc3BhLWpzIiwidmVyc2lvbiI6IjEuMjEuMCJ9", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36", 64, 10000, 50, 10 * time.Minute, 32, 4 << 20
 
 var (
 	ErrUnauthorized, ErrTooManyTasks                              = errors.New("密钥无效或已失效，请重新登录"), errors.New("进行中的任务太多了，请等一部分完成后再提交")
-	proxyCredentials, base64DataURIPattern, thinkBlockPattern     = regexp.MustCompile(`(?i)((?:https?|socks5h?|socks)://)[^\s/@:]+:[^\s/@]+@`), regexp.MustCompile(`data:[\w/.+;-]+;base64,[A-Za-z0-9+/=]+`), regexp.MustCompile(`(?is)<think>.*?</think>`)
+	proxyCredentials, base64DataURIPattern, thinkBlockPattern     = regexp.MustCompile(`(?i)((?:https?|socks5h?|socks)://)[^\s/@:]+:[^\s/@]+@`), regexp.MustCompile(`data:[\w/.+;-]+;base64,[A-Za-z0-9+/=]+`), regexp.MustCompile(`(?is)<think>(?:.*?</think>|.*$)`)
 	selfProcess, monoEpoch                                        = sync.OnceValues(func() (*process.Process, error) { return process.NewProcess(int32(os.Getpid())) }), time.Now()
 	sensitiveWordFallbackImageURL, telegramAPI, telegramImagesDir = "https://img3.67.si/images/sensitive_word_error.jpg", "https://api.telegram.org", filepath.Join("data", "images")
 	sha256Pool, fastPNGEncoder, tgHeaderEscaper                   = sync.Pool{New: func() any { return sha256.New() }}, png.Encoder{CompressionLevel: png.BestSpeed}, strings.NewReplacer("\\", "\\\\", `"`, "\\\"")
@@ -1408,54 +1408,133 @@ func (s *AIService) ReviewTextMessages(ctx Ctx, messages []M, callLog *CallLog) 
 		return s.reviewRequest(ctx, "text", strings.Join(parts, "\n"), imgs, callLog)
 	}, nil)
 }
+func buildAIReviewPayload(ep, model string, content any) (M, string, int) {
+	short := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndex(short, "/"); i >= 0 {
+		short = short[i+1:]
+	}
+	hasPrefix := func(p string) bool {
+		return short == p || strings.HasPrefix(short, p+"-") || strings.HasPrefix(short, p+".")
+	}
+	o1 := hasPrefix("o1")
+	openAIReasoning := o1 || hasPrefix("o3") || hasPrefix("o4") || hasPrefix("gpt-5") || hasPrefix("gpt-6")
+	tokKey := iff(openAIReasoning || strings.Contains(strings.ToLower(ep), "api.groq.com"), "max_completion_tokens", "max_tokens")
+	maxTokens, effort := aiReviewDefaultMaxTokens, ""
+	switch {
+	case strings.HasPrefix(short, "qwen3") && !strings.Contains(short, "thinking") && !strings.Contains(short, "instruct"):
+		effort = "none"
+	case (openAIReasoning && !o1) || hasPrefix("gpt-oss"):
+		effort, maxTokens = "low", aiReviewReasoningLowMaxTokens
+	case o1 || strings.HasPrefix(short, "qwq") || strings.Contains(short, "reasoner") || strings.Contains(short, "thinking") || strings.Contains(short, "-r1") || short == "r1":
+		maxTokens = aiReviewFallbackMaxTokens
+	}
+	body := M{"model": model, "messages": []M{{"role": "user", "content": content}}, tokKey: maxTokens}
+	if !openAIReasoning {
+		body["temperature"] = 0
+	}
+	if effort != "" {
+		body["reasoning_effort"] = effort
+	}
+	return body, tokKey, maxTokens
+}
 func (s *AIService) evalAIReview(ctx Ctx, ep, key, model string, content any) (decRaw, kind, norm, preview, stage string, code int, err error) {
-	payload, _ := json.Marshal(M{"model": model, "messages": []M{{"role": "user", "content": content}}, "temperature": 0})
+	cl := &http.Client{Timeout: aiReviewTimeout}
+	do(s != nil && s.proxy != nil, func() { cl = s.proxy.Client("", false, true) })
+	return s.evalAIReviewWithClient(ctx, cl, ep, key, model, content)
+}
+func (s *AIService) evalAIReviewWithClient(ctx Ctx, cl *http.Client, ep, key, model string, content any) (decRaw, kind, norm, preview, stage string, code int, err error) {
 	reqCtx, cancel := context.WithTimeout(ctx, aiReviewTimeout)
 	defer cancel()
-	cl := &http.Client{Timeout: aiReviewTimeout}
 	clean := func(v string) string { return strings.ReplaceAll(v, key, "[REDACTED]") }
-	do(s != nil && s.proxy != nil, func() { cl = s.proxy.Client("", false, true) })
-	raw, code, rerr := doHTTP(reqCtx, cl, "POST", ep, http.Header{"Authorization": {"Bearer " + key}, "Content-Type": {"application/json"}}, bytes.NewReader(payload), 4<<20)
-	if rerr != nil {
-		return "", "", "", "", "req", code, errors.New(clean(redactProxy(rerr.Error())))
-	}
-	if code < 200 || code >= 300 {
-		var f struct{ Error struct{ Message string } }
-		_ = json.Unmarshal(raw, &f)
-		return "", "", "", "", "req", code, fmt.Errorf("AI 审核 HTTP %d: %s", code, cmp.Or(truncatePreview(clean(f.Error.Message), 300), http.StatusText(code)))
-	}
-	preview = truncatePreview(clean(string(raw)), 300)
-	var parsed any
-	jerr := json.Unmarshal(raw, &parsed)
-	if jerr != nil {
-		return "", "", "", preview, "json", code, jerr
-	}
-	root, _ := parsed.(M)
-	choices, _ := root["choices"].([]any)
-	ok := false
-	if len(choices) > 0 {
-		first, _ := choices[0].(M)
-		msg, _ := first["message"].(M)
-		switch v := msg["content"].(type) {
-		case nil:
-		case string:
-			decRaw, ok = strings.TrimSpace(v), true
-		case []any:
-			var parts []string
-			each(v, func(it any) {
-				var p, t = M(nil), ""
-				config.Steps(func() { p, _ = it.(M); t = strings.TrimSpace(strFromMap(p, "text")) }, func() { do(t != "", func() { parts = append(parts, t) }) })
-			})
-			decRaw, ok = strings.Join(parts, "\n"), len(parts) > 0
-		default:
-			decRaw, ok = strings.TrimSpace(fmt.Sprint(v)), true
+	body, tokKey, maxTokens := buildAIReviewPayload(ep, model, content)
+	swappedTokKey, retriedLength := false, false
+	for attempt := 0; attempt < 4; attempt++ {
+		decRaw, kind, norm, preview = "", "", "", ""
+		payload, _ := json.Marshal(body)
+		raw, statusCode, rerr := doHTTP(reqCtx, cl, "POST", ep, http.Header{"Authorization": {"Bearer " + key}, "Content-Type": {"application/json"}}, bytes.NewReader(payload), 4<<20)
+		code = statusCode
+		if rerr != nil {
+			return "", "", "", "", "req", code, errors.New(clean(redactProxy(rerr.Error())))
 		}
+		if code < 200 || code >= 300 {
+			var f struct{ Error struct{ Message string } }
+			_ = json.Unmarshal(raw, &f)
+			if code == http.StatusBadRequest {
+				lowErr, changed := strings.ToLower(cmp.Or(f.Error.Message, string(raw))), false
+				if _, has := body["reasoning_effort"]; has && strings.Contains(lowErr, "reasoning_effort") {
+					delete(body, "reasoning_effort")
+					if maxTokens < aiReviewFallbackMaxTokens {
+						maxTokens = aiReviewFallbackMaxTokens
+						body[tokKey] = maxTokens
+					}
+					changed = true
+				}
+				if !swappedTokKey {
+					if _, has := body["max_tokens"]; has && strings.Contains(lowErr, "max_tokens") {
+						delete(body, "max_tokens")
+						tokKey = "max_completion_tokens"
+						body[tokKey] = maxTokens
+						swappedTokKey, changed = true, true
+					} else if _, has := body["max_completion_tokens"]; has && strings.Contains(lowErr, "max_completion_tokens") {
+						delete(body, "max_completion_tokens")
+						tokKey = "max_tokens"
+						body[tokKey] = maxTokens
+						swappedTokKey, changed = true, true
+					}
+				}
+				if _, has := body["temperature"]; has && strings.Contains(lowErr, "temperature") {
+					delete(body, "temperature")
+					changed = true
+				}
+				if changed {
+					continue
+				}
+			}
+			return "", "", "", "", "req", code, fmt.Errorf("AI 审核 HTTP %d: %s", code, cmp.Or(truncatePreview(clean(f.Error.Message), 300), http.StatusText(code)))
+		}
+		preview = truncatePreview(clean(string(raw)), 300)
+		var parsed any
+		jerr := json.Unmarshal(raw, &parsed)
+		if jerr != nil {
+			return "", "", "", preview, "json", code, jerr
+		}
+		root, _ := parsed.(M)
+		choices, _ := root["choices"].([]any)
+		ok, finishReason := false, ""
+		if len(choices) > 0 {
+			first, _ := choices[0].(M)
+			finishReason = strings.ToLower(strings.TrimSpace(strFromMap(first, "finish_reason")))
+			msg, _ := first["message"].(M)
+			switch v := msg["content"].(type) {
+			case nil:
+			case string:
+				decRaw, ok = strings.TrimSpace(v), true
+			case []any:
+				var parts []string
+				each(v, func(it any) {
+					var p, t = M(nil), ""
+					config.Steps(func() { p, _ = it.(M); t = strings.TrimSpace(strFromMap(p, "text")) }, func() { do(t != "", func() { parts = append(parts, t) }) })
+				})
+				decRaw, ok = strings.Join(parts, "\n"), len(parts) > 0
+			default:
+				decRaw, ok = strings.TrimSpace(fmt.Sprint(v)), true
+			}
+		}
+		if ok {
+			kind, norm = classifyReviewDecision(decRaw)
+		}
+		if !retriedLength && finishReason == "length" && (!ok || kind == "") && maxTokens < aiReviewFallbackMaxTokens {
+			retriedLength = true
+			maxTokens = aiReviewFallbackMaxTokens
+			body[tokKey] = maxTokens
+			continue
+		}
+		if !ok {
+			return "", "", "", preview, "shape", code, errors.New("审核响应缺少 choices[0].message.content")
+		}
+		return decRaw, kind, norm, preview, iff(kind == "", "ambig", "ok"), code, nil
 	}
-	if !ok {
-		return "", "", "", preview, "shape", code, errors.New("审核响应缺少 choices[0].message.content")
-	}
-	kind, norm = classifyReviewDecision(decRaw)
-	return decRaw, kind, norm, preview, iff(kind == "", "ambig", "ok"), code, nil
+	return "", "", "", "", "req", code, errors.New("AI 审核请求重试次数超限")
 }
 func (s *AIService) reviewRequest(ctx Ctx, scope, text string, images []ReviewImage, callLog *CallLog) error {
 	if s == nil || s.config == nil {
